@@ -327,6 +327,26 @@ export default async function (pi: ExtensionAPI) {
     }
   }
 
+  // Automatic check-in ------------------------------------------------------
+  //
+  // The runner checks in while pi RUNS: at startup it catches up on a day
+  // that was missed, and a timer keeps it current while the session stays
+  // open. There is no resident daemon - pi is an interactive agent, and
+  // nothing here keeps running after it exits.
+  const autoCheckinDeps = {
+    members: async () => storeFor('cn').poolMembers(),
+    log: (message: string) => console.warn(`[pi-provider-workbuddy] ${message}`),
+  }
+  pi.on('session_start', async (_event, ctx) => {
+    try {
+      const { syncAutoCheckin } = await import('./auto-checkin-runner.ts')
+      syncAutoCheckin(autoCheckinDeps)
+    } catch (error) {
+      console.warn('[pi-provider-workbuddy] auto check-in start failed:',
+        error instanceof Error ? error.message : error)
+    }
+  })
+
   // Register the custom API implementation that delegates to the built-in
   // openai-completions with WorkBuddy wire rewrites.
   try {
@@ -482,7 +502,7 @@ export default async function (pi: ExtensionAPI) {
       const state = readPoolState(region)
       const members = await store.poolMembers()
 
-      const describe = (): string => {
+      const describe = async (): Promise<string> => {
         const lines: string[] = []
         lines.push(`${PROVIDER_NAMES[region]} 账号池：${state.enabled ? '已开启（由账号池为每次请求挑号）' : '已关闭（你选的账号服务每一次请求）'}`)
         if (members.length === 0) {
@@ -506,11 +526,15 @@ export default async function (pi: ExtensionAPI) {
           const picked = members.find(member => member.id === state.selectedId)
           lines.push(`  当前使用：${picked === undefined ? '未指定（将使用唯一账号）' : picked.id.slice(0, 8)}`)
         }
+        lines.push(`  自动签到：${state.autoSign === true ? '已开启（pi 运行期间自动签）' : '已关闭'}`)
+        const { autoCheckinStatus } = await import('./auto-checkin-runner.ts')
+        const today = autoCheckinStatus(region)
+        if (today !== undefined) lines.push(`  ${today}`)
         return lines.join('\n')
       }
 
       if (action === undefined || action === '' || action === 'status' || action === 'list') {
-        await ctx.ui.notify(describe(), 'info')
+        await ctx.ui.notify(await describe(), 'info')
         return
       }
 
@@ -619,6 +643,38 @@ export default async function (pi: ExtensionAPI) {
         }
       }
       await ctx.ui.notify(`账号池签到（北京时间 ${beijingDay()}，共 ${targets.length} 个账号）：\n${lines.join('\n')}`, 'info')
+    },
+  })
+
+  pi.registerCommand('workbuddy.pool.auto-sign', {
+    description: '开关自动签到：/workbuddy.pool.auto-sign [on|off]',
+    handler: async (args, ctx) => {
+      const target = args.trim().toLowerCase()
+      if (target !== 'on' && target !== 'off') {
+        const state = readPoolState('cn')
+        await ctx.ui.notify(
+          `自动签到：${state.autoSign === true ? '已开启' : '已关闭'}。\n`
+          + '开启后，pi 运行期间会自动给账号池里所有账号签到；启动时会补签当天遗漏的。\n'
+          + '用法：/workbuddy.pool.auto-sign on|off',
+          'info',
+        )
+        return
+      }
+      const { setAutoCheckin } = await import('./auto-checkin-runner.ts')
+      setAutoCheckin('cn', target === 'on', {
+        members: async () => storeFor('cn').poolMembers(),
+        log: (message: string) => console.warn(`[pi-provider-workbuddy] ${message}`),
+      })
+      if (target === 'on') {
+        const state = readPoolState('cn')
+        await ctx.ui.notify(
+          `自动签到已开启：账号池里 ${state.memberIds.length} 个账号会在 pi 运行期间自动签到`
+          + '（启动时补签当天遗漏的；国际版没有签到活动，不受影响）。',
+          'info',
+        )
+      } else {
+        await ctx.ui.notify('自动签到已关闭。', 'info')
+      }
     },
   })
 }

@@ -90,6 +90,8 @@ export interface PoolState {
   memberIds: string[]
   /** The account the user picked; used when the pool is disabled. */
   selectedId?: string
+  /** Whether the plugin checks in on its own while pi runs. */
+  autoSign?: boolean
   /** Per-account observations, keyed by account id. */
   failures: Record<string, PoolFailure>
 }
@@ -168,6 +170,7 @@ export function readPoolState(region: WorkBuddyRegion): PoolState {
         ? parsed.memberIds.filter((id): id is string => typeof id === 'string')
         : [],
       ...(typeof parsed.selectedId === 'string' ? { selectedId: parsed.selectedId } : {}),
+      ...(parsed.autoSign === true ? { autoSign: true } : {}),
       failures: typeof parsed.failures === 'object' && parsed.failures !== null
         ? parsed.failures as Record<string, PoolFailure>
         : {},
