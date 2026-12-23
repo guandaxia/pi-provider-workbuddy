@@ -26,9 +26,9 @@
  * dingminhua/dsh-connect-workbuddy (MIT).
  */
 
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { createDecipheriv, createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, win32 } from 'node:path'
 
@@ -57,8 +57,21 @@ export const WORKBUDDY_APP_EXECUTABLE_ENV = 'WORKBUDDY_APP_EXECUTABLE'
 
 const KEY_FETCH_TIMEOUT_MS = 10_000
 
-/** File names the WorkBuddy desktop executable goes by on Windows. */
-const APP_EXECUTABLE_NAMES: readonly string[] = ['WorkBuddy.exe', 'WorkBuddyAI.exe']
+/**
+ * File names the WorkBuddy desktop executable goes by on Windows.
+ * `WorkBuddy-app.exe` is the real Electron binary inside `versions/<v>/`;
+ * the root `WorkBuddy.exe` is only a launcher that re-spawns a child, so it
+ * cannot answer the key request directly.
+ */
+const APP_EXECUTABLE_NAMES: readonly string[] = [
+  'WorkBuddy-app.exe', 'WorkBuddy.exe', 'WorkBuddyAI.exe',
+]
+
+/** Uninstall registry roots that carry the desktop app's install location. */
+const WINDOWS_UNINSTALL_ROOTS: readonly string[] = [
+  'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+  'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+]
 
 /** Windows install directories (relative to %LOCALAPPDATA% / ProgramFiles). */
 const WINDOWS_APP_SUBDIRECTORIES: readonly (readonly string[])[] = [
@@ -203,6 +216,78 @@ function stripRegistryQuotes(value: string): string | undefined {
   return trimmed.slice(1, closing).trim()
 }
 
+/**
+ * Install directories the Windows uninstall registry records for the desktop
+ * app. The app is a per-user install and may live on ANY drive — the
+ * fixed-path candidates below cannot see it, and a token that cannot be
+ * decrypted reads as "not signed in" rather than as an error.
+ */
+export function readRegistryInstallDirs(): string[] {
+  const dirs: string[] = []
+  for (const root of WINDOWS_UNINSTALL_ROOTS) {
+    let output = ''
+    try {
+      output = execFileSync('reg.exe', ['query', root, '/s', '/f', 'WorkBuddy'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 10_000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+    } catch {
+      // `reg query` exits non-zero when nothing matches — not an error.
+      continue
+    }
+    for (const block of output.split(/\r?\n\r?\n/)) {
+      if (!/DisplayName\s+REG_SZ\s+.*(?:WorkBuddy|CodeBuddy)/iu.test(block)) continue
+      const icon = /DisplayIcon\s+REG_SZ\s+(.+)/iu.exec(block)?.[1]?.trim()
+      const location = /InstallLocation\s+REG_SZ\s+(.+)/iu.exec(block)?.[1]?.trim()
+      const fromIcon = icon === undefined
+        ? undefined
+        : win32.dirname(icon.replace(/,\s*-?\d+\s*$/u, '').replace(/^"|"$/gu, ''))
+      const dir = location !== undefined && location !== '' ? location : fromIcon
+      if (dir !== undefined && dir !== '') dirs.push(dir)
+    }
+  }
+  return [...new Set(dirs)]
+}
+
+/** Order two dotted version names the way a release list is ordered. */
+function compareVersionNames(a: string, b: string): number {
+  const pa = a.split('.')
+  const pb = b.split('.')
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const na = Number(pa[i])
+    const nb = Number(pb[i])
+    if (!Number.isFinite(na) || !Number.isFinite(nb)) return a.localeCompare(b)
+    if (na !== nb) return na - nb
+  }
+  return 0
+}
+
+/**
+ * `versions/<v>/<exe>` — where the real Electron binary lives on disk. The
+ * newest release wins; staging directories (leading dot) are skipped.
+ */
+function versionedAppCandidates(dir: string): string[] {
+  const versionsDir = win32.join(dir, 'versions')
+  let names: string[]
+  try {
+    names = readdirSync(versionsDir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+      .map(entry => entry.name)
+  } catch {
+    return []
+  }
+  const out: string[] = []
+  for (const version of names.sort(compareVersionNames).reverse()) {
+    for (const name of APP_EXECUTABLE_NAMES) {
+      const candidate = win32.join(versionsDir, version, name)
+      if (existsSync(candidate)) out.push(candidate)
+    }
+  }
+  return out
+}
+
 /** Candidate paths of the desktop executable, in probe order. */
 export function workbuddyAppExecutableCandidates(
   platform: NodeJS.Platform = process.platform,
@@ -212,6 +297,14 @@ export function workbuddyAppExecutableCandidates(
 ): string[] {
   const candidates: (string | undefined)[] = [env[WORKBUDDY_APP_EXECUTABLE_ENV]?.trim()]
   if (platform === 'win32') {
+    // The registry is authoritative: it names the drive the app was
+    // installed on, which the fixed paths below cannot know.
+    for (const dir of readRegistryInstallDirs()) {
+      candidates.push(...versionedAppCandidates(dir))
+      for (const name of APP_EXECUTABLE_NAMES) {
+        candidates.push(win32.join(dir, name))
+      }
+    }
     const local = env['LOCALAPPDATA']?.trim()
     const programFiles = env['ProgramFiles']?.trim()
     const programFilesX86 = env['ProgramFiles(x86)']?.trim()
@@ -296,10 +389,21 @@ export function readAtRestKey(): Promise<Buffer | undefined> {
     return Promise.resolve(undefined)
   }
   inflightKey = (async (): Promise<Buffer | undefined> => {
-    const executable = findWorkbuddyAppExecutable()
-    if (executable === undefined) return undefined
-    const payload = await fetchAtRestKeyPayload(executable)
-    return deriveAtRestKey(payload)
+    // Several candidates can exist for one install (a launcher next to the
+    // real binary); the launcher re-spawns a child and cannot answer the
+    // key request, so each candidate is tried until one replies.
+    let lastError: unknown
+    for (const executable of workbuddyAppExecutableCandidates()) {
+      if (!existsSync(executable)) continue
+      try {
+        const payload = await fetchAtRestKeyPayload(executable)
+        return deriveAtRestKey(payload)
+      } catch (error) {
+        lastError = error
+      }
+    }
+    if (lastError !== undefined) throw lastError
+    return undefined
   })().then(key => {
     cachedKey = key
     failedKeyAtMs = key === undefined ? Date.now() : 0

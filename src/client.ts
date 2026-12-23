@@ -593,11 +593,16 @@ export class WorkBuddyUpstreamClient {
       return {}
     }
     const now = new Date()
+    // The upstream parses these with `yyyy-MM-dd HH:mm:ss`; the year/month/day
+    // parts were previously joined with spaces, which it rejected with
+    // "PackageEndTimeRangeBegin must be yyyy-MM-dd HH:mm:ss".
     const format = (date: Date): string => [
       date.getFullYear().toString().padStart(4, '0'),
+      '-',
       (date.getMonth() + 1).toString().padStart(2, '0'),
+      '-',
       date.getDate().toString().padStart(2, '0'),
-    ].join(' ') + ' ' + [
+    ].join('') + ' ' + [
       date.getHours().toString().padStart(2, '0'),
       date.getMinutes().toString().padStart(2, '0'),
       date.getSeconds().toString().padStart(2, '0'),
