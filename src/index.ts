@@ -123,6 +123,38 @@ function poolResolverFor(region: WorkBuddyRegion): PoolResolver {
 }
 
 /**
+ * How many accounts this region knows about.
+ *
+ * Counting is enough for the status line: the pool view lists them, and
+ * the status line only needs to say that the single account it printed is
+ * not the only one on the machine.
+ */
+async function countPoolMembers(region: WorkBuddyRegion): Promise<number> {
+  try {
+    return (await storeFor(region).poolMembers()).length
+  } catch {
+    // A count that cannot be read must not break the status line.
+    return 0
+  }
+}
+
+/**
+ * The note the status line prints for a region that holds more than one
+ * account.
+ *
+ * The status line reports ONE account - the one that serves. Without this
+ * note a single name reads as "this is the only account", which is not
+ * what the machine has.
+ *
+ * `undefined` for zero or one account: there is nothing to disambiguate.
+ */
+export function multiAccountNote(count: number, region: WorkBuddyRegion): string | undefined {
+  if (count <= 1) return undefined
+  return `  本区有 ${count} 个账号，上面显示的是服务当前请求的那个；`
+    + `全部账号与各自积分见 /workbuddy.pool ${region}`
+}
+
+/**
  * Map an upstream error kind onto the pool's exclusion vocabulary.
  *
  * The kinds that never reach here are the ones the pool does not rotate on.
@@ -419,6 +451,13 @@ export default async function (pi: ExtensionAPI) {
         if (region === 'cn' && credential !== undefined) {
           lines.push(`  ${await describeCheckinToday(region, credential)}`)
         }
+        // The lines above report ONE account - the one that serves. When
+        // more than one is signed in, say so, and point at the view that
+        // lists them all: otherwise a single name reads as "this is the
+        // only account", which is not what the machine has.
+        const memberCount = await countPoolMembers(region)
+        const note = multiAccountNote(memberCount, region)
+        if (note !== undefined) lines.push(note)
       }
       await ctx.ui.notify(lines.join('\n'), 'info')
     },

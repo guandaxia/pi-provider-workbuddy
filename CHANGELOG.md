@@ -31,8 +31,9 @@ the automatic check-in to it.
   the manual command does, which reads the status first and reports "done"
   without sending a claim.
 - **`/workbuddy.pool.sign`**, a check-in for every account in the pool.
-- **Test suite.** 34 tests over the pool's decision rules, the rotation
-  behaviour, and the check-in scheduler's timing rules.
+- **Test suite.** 38 tests over the pool's decision rules, the rotation
+  behaviour, the check-in scheduler's timing rules, and the status line's
+  multi-account note.
 
 ### Fixed
 
@@ -56,6 +57,10 @@ the automatic check-in to it.
   on an empty pool.
 - **The automatic check-in only schedules the regions that have a
   campaign**, and its timers are cleared when the session ends.
+- **`/workbuddy.status` says how many accounts a region holds** when there
+  is more than one. The status line reports the account that serves the
+  next request; without the count, a single name reads as "this is the
+  only account" on a machine that has several.
 
 ### Changed
 
