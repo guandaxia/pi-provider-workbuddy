@@ -108,6 +108,15 @@ export function createWorkBuddyStream(
           ? [{ id: 'single', credential: await resolveCredential(), expiresAtMs: 0 }] as PoolMember[]
           : await pool.candidates())
 
+        // A pool with no member cannot serve a request. Rather than fail on
+        // an undefined credential, fall back to the resolved credential -
+        // the account the user actually signed in with. An empty pool means
+        // "I did not choose any account for automatic routing", not "the
+        // plugin should refuse to talk to the upstream".
+        if (members.length === 0) {
+          members.push({ id: 'single', credential: await resolveCredential(), expiresAtMs: 0 })
+        }
+
         // The DSML gate rides on the request's own tool declarations, read
         // from the transcript's system messages (the same source the inner
         // api reads; the request body itself is only fully known inside
