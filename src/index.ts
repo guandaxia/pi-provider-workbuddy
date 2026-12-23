@@ -346,6 +346,17 @@ export default async function (pi: ExtensionAPI) {
         error instanceof Error ? error.message : error)
     }
   })
+  // The timers are unref'd, so they never hold the process open - but
+  // clearing them on shutdown means a reload does not leave the previous
+  // runtime's timer ticking alongside the new one.
+  pi.on('session_shutdown', async () => {
+    try {
+      const { stopAutoCheckin } = await import('./auto-checkin-runner.ts')
+      stopAutoCheckin()
+    } catch {
+      // A shutdown handler must never throw.
+    }
+  })
 
   // Register the custom API implementation that delegates to the built-in
   // openai-completions with WorkBuddy wire rewrites.

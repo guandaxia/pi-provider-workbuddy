@@ -39,6 +39,7 @@
 
 import {
   AUTO_CHECKIN_IDLE_MS,
+  autoCheckinRegions,
   emptyAutoCheckinState,
   foldAttempt,
   isDue,
@@ -205,9 +206,13 @@ async function autoCheckinTick(region: WorkBuddyRegion, deps: AutoCheckinDeps): 
  * takes effect without a restart. Disarming CLEARS the timer rather than
  * leaving it to notice: an off switch must stop the work immediately, not
  * at the next tick.
+ *
+ * Only the regions that HAVE a campaign are scheduled. The international
+ * build ships with the campaign off, so arming a timer there would tick
+ * every half hour for a check-in that can never succeed.
  */
 export function syncAutoCheckin(deps: AutoCheckinDeps): void {
-  for (const region of ['cn', 'global'] as const) {
+  for (const region of autoCheckinRegions()) {
     if (autoCheckinEnabled(region)) {
       const runner = runnerFor(region)
       if (runner.timer === undefined) scheduleAutoCheckin(region, 0, deps)
@@ -242,8 +247,13 @@ export function setAutoCheckin(region: WorkBuddyRegion, enabled: boolean, deps: 
   syncAutoCheckin(deps)
 }
 
-/** Today's summary for the status line. */
-export function autoCheckinStatus(region: WorkBuddyRegion): string | undefined {
+/**
+ * Today's summary for the status line.
+ *
+ * The state file is shared by every region that has a campaign, and today
+ * only the CN build does, so the region is not part of the lookup.
+ */
+export function autoCheckinStatus(_region: WorkBuddyRegion): string | undefined {
   const state = readAutoCheckinState()
   if (state === undefined) return undefined
   const summary = todaySummary(state, Date.now())

@@ -94,7 +94,7 @@ git config --global https.proxy http://127.0.0.1:7890
 
 | 命令 | 区域 | 说明 |
 | --- | --- | --- |
-| `/workbuddy.status` | 两个区域 | 登录状态、凭据来源、token 有效期、积分余额、今日签到状态（只读） |
+| `/workbuddy.status` | 两个区域 | 登录状态、凭据来源、token 有效期、积分余额、今日签到状态（不花积分） |
 | `/workbuddy.sign` | 国内版 | 领取今日签到积分；已签到 / 活动未开启会如实说明 |
 | `/workbuddy.pool [on\|off\|add\|rm\|use <id>]` | 国内版（默认） | 账号池：开关、成员增删、选号；不带参数查看当前状态 |
 | `/workbuddy.pool global ...` | 国际版 | 同上，作用于国际版账号池 |
@@ -212,6 +212,10 @@ WORKBUDDY_APP_EXECUTABLE="E:\Program Files\workbuddy\versions\<版本>\WorkBuddy
 **Q：插件会把我的凭据传到哪里？**
 
 凭据只在本机流转：桌面端文件只读，刷新得到的 token 写在 `~/.pi/agent/workbuddy/` 下，请求只发往 WorkBuddy 自己的网关。插件没有任何遥测，也不经过任何第三方服务器。
+
+**Q：`/workbuddy.status` 说「不花积分」，它会不会改我的账号？**
+
+不会花积分——它只读状态和余额。但它**会**在 token 临近过期时顺手刷新一次并把新 token 写进本地文件（刷新本身是免费的，不消耗积分）。这是为了让你看到的状态是准的；不刷新的话，你看到的可能是「已过期」而实际上还能用。
 
 ## 工作原理
 
