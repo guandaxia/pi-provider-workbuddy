@@ -1,7 +1,7 @@
 # pi-provider-workbuddy
 
 <p align="center">
-  <b>把本机登录的 WorkBuddy（CodeBuddy）模型接入 pi —— 国内版与国际版两个 provider 并行注册，OAuth 扫码登录，模型目录带真实积分倍率，只读积分查询，国内版每日签到。</b>
+  <b>把本机登录的 WorkBuddy（CodeBuddy）模型接入 pi —— 国内版与国际版两个 provider 并行注册，OAuth 扫码登录，模型目录带真实积分倍率，只读积分查询，账号池自动换号，国内版每日签到。</b>
 </p>
 
 ---
@@ -15,6 +15,7 @@
 - **只读积分查询**：`/workbuddy.status` 查看两个区域的登录状态、token 有效期、积分余额，以及国内版**今天有没有签到**，不花积分。
 - **每日签到**：`/workbuddy.sign` 领取国内版（WorkBuddy CN）的每日签到积分。先查活动状态，活动进行中且今天未领才领取——重复执行不会重复领，也不会把「今天已签」报成失败。
 - **账号池**：多账号时由账号池为每次请求挑号，失败自动换号；只有「账号级」的失败才换——请求不合法、模型繁忙、平台排队、渠道校验这四类不换，换号只会为同一个拒绝白烧一次配额。关掉则由你选的账号服务每一次请求，失败如实报错。
+- **自动签到**：开启后，pi 运行期间自动给账号池里的账号签到；启动时补签当天遗漏的。默认关闭——签到是账号上的真实写操作，由你决定要不要让插件代劳。
 - **工具调用恢复**：上游偶尔把工具调用写进正文文本而不是结构化字段，插件按严格的四道闸（已闭合、名字已声明、请求有工具、无缺参）把它恢复成真正的工具调用；不满足条件的原样展示，从不猜测。
 - **错误说得清楚**：排队时告诉你排在第几位；积分耗尽、模型负载高、登录失效各有各的提示，不把「模型忙」说成「余额不足」。
 
@@ -31,10 +32,14 @@ pi install npm:pi-provider-workbuddy
 **方式二：从 GitHub 安装**
 
 ```bash
-pi install git:github.com/lorlike/pi-provider-workbuddy
+pi install git:github.com/guandaxia/pi-provider-workbuddy
 ```
 
 安装完成后重启 pi（或运行 `/reload`），然后运行 `pi list` 确认 `pi-provider-workbuddy` 出现在列表里。
+
+> **用 fork 安装可以拿到账号池与自动签到。** npm 上的 `0.2.0` 还没有这两项功能；
+> fork 的 `main` 分支已经包含。账号池与自动签到都能用，但只在你**显式勾选账号**并
+> **显式开启开关**之后才会生效——插件不替你做决定。
 
 ## 快速开始
 
@@ -68,6 +73,21 @@ pi install git:github.com/lorlike/pi-provider-workbuddy
 | `/workbuddy.pool [cn\|global] [on\|off\|add\|rm\|use <id>]` | 账号池：开关、成员增删、选号；不带参数查看当前状态 |
 | `/workbuddy.pool.sign` | 给账号池里**所有**账号签到（仅国内版） |
 | `/workbuddy.pool.auto-sign [on\|off]` | 自动签到开关（仅国内版） |
+
+### 签到（目前只有国内版）
+
+```text
+/workbuddy.sign      # 领取今天的签到积分
+/workbuddy.status    # 看今天签到了没有
+```
+
+行为说明：
+
+- **先问状态再领**：`/workbuddy.sign` 先查活动状态（`checkin-activity-status`，旧端点 `checkin-status` 作后备），活动进行中且今天未领才调 `daily-checkin`。所以它**幂等**，一天跑几次都只有第一次真正领取。
+- **按北京时间算一天**：签到日以 UTC+8 划分（固定偏移，不依赖系统时区数据库）。
+- **如实报告**：上游会区分「已签到（code 1001）」「账号不能参与（1002）」「活动已结束（1003）」，插件照原样转述，不把拒绝说成网络失败。
+- **本地只记结论**：结果写在 `~/.pi/agent/workbuddy/workbuddy-checkin.json`，只存「哪天 / 结论 / 积分 / 连签天数」，**不存昵称也不存 token**。上游查不到状态时，`/workbuddy.status` 只会显示**当天**的本地记录，并明确标注是本地记录——没看到的一天绝不会被说成「已签到」。
+- **国际版没有这个活动**：上游国际版出厂即关闭签到，`/workbuddy.sign global` 会直接说明，不浪费一次请求。
 
 ### 账号池
 
@@ -118,21 +138,6 @@ pi install git:github.com/lorlike/pi-provider-workbuddy
 
 **幂等**：走的是和手动命令同一个流程，先查状态，已签的**不发写入请求**。所以重启、重试、定时器重复触发都不会重复领。
 
-### 签到（目前只有国内版）
-
-```text
-/workbuddy.sign      # 领取今天的签到积分
-/workbuddy.status    # 看今天签到了没有
-```
-
-行为说明：
-
-- **先问状态再领**：`/workbuddy.sign` 先查活动状态（`checkin-activity-status`，旧端点 `checkin-status` 作后备），活动进行中且今天未领才调 `daily-checkin`。所以它**幂等**，一天跑几次都只有第一次真正领取。
-- **按北京时间算一天**：签到日以 UTC+8 划分（固定偏移，不依赖系统时区数据库）。
-- **如实报告**：上游会区分「已签到（code 1001）」「账号不能参与（1002）」「活动已结束（1003）」，插件照原样转述，不把拒绝说成网络失败。
-- **本地只记结论**：结果写在 `~/.pi/agent/workbuddy/workbuddy-checkin.json`，只存「哪天 / 结论 / 积分 / 连签天数」，**不存昵称也不存 token**。上游查不到状态时，`/workbuddy.status` 只会显示**当天**的本地记录，并明确标注是本地记录——没看到的一天绝不会被说成「已签到」。
-- **国际版没有这个活动**：上游国际版出厂即关闭签到，`/workbuddy.sign global` 会直接说明，不浪费一次请求。
-
 ## 常见问题
 
 **Q：启动时报「No API key found for workbuddy」？**
@@ -146,13 +151,22 @@ pi install git:github.com/lorlike/pi-provider-workbuddy
 - **字段已加密且拿不到密钥** → 需要已安装的 WorkBuddy 桌面 App 在场（插件通过它自身的解密能力读凭据），确认 App 已安装且版本较新；
 - **属于另一个地区** → 登录信息是真实可用的，只是挂在另一个区域下，用对应的 `/login` 入口即可。
 
+插件通过卸载注册表定位 App 的安装目录，所以**装在非默认盘符（如 `E:\Program Files\workbuddy`）也能找到**。
+如果仍然读不到凭据，可以用环境变量直接指定：
+
+```bash
+WORKBUDDY_APP_EXECUTABLE="E:\Program Files\workbuddy\versions\<版本>\WorkBuddy-app.exe"
+```
+
+注意要用 `versions/<版本>/WorkBuddy-app.exe`（真正的 Electron 二进制），而不是根目录的 `WorkBuddy.exe`——后者只是启动器，无法直接应答密钥请求。
+
 **Q：国际版报错「该账号属于国内版」或反过来？**
 
 两个区域的凭据互不通用（国际版还有 `workbuddy.ai` 与 `codebuddy.ai` 两个品牌域名的区分），请用对应区域的 `/login` 入口重新登录。
 
 **Q：模型请求返回渠道校验错误（code 11128）？**
 
-这是上游网关对请求内容的指纹校验，与账号、积分、网络都无关，换账号也不会改变结果。插件已对已知的第三方 agent 提示词做归一化处理；如果仍被拦截，请到 [Issues](https://github.com/lorlike/pi-provider-workbuddy/issues) 反馈。
+这是上游网关对请求内容的指纹校验，与账号、积分、网络都无关，换账号也不会改变结果。插件已对已知的第三方 agent 提示词做归一化处理；如果仍被拦截，请到 [Issues](https://github.com/guandaxia/pi-provider-workbuddy/issues) 反馈。
 
 **Q：插件会把我的凭据传到哪里？**
 
@@ -167,9 +181,11 @@ pi（openai-completions 内建实现）
         developer→system、保证 system 头、已测得的渠道指纹前置中性头
       · WorkBuddy 头：Bearer token、会话身份三件套（每请求现生成）、
         CLI UA、X-User-Id / X-Enterprise-Id / X-Domain
+      · 账号池：池开启时按排序选账号；失败后先分类，
+        只有「账号级」的失败才换下一个并重建 URL 与头
   → 国内版 https://copilot.tencent.com/v2/chat/completions
     国际版 https://www.workbuddy.ai（或 codebuddy.ai，按凭据域路由）
-  → SSE 流过 DSML 恢复缓冲（见「功能」第 6 条）
+  → SSE 流过 DSML 恢复缓冲（见「工具调用恢复」）
   → 错误分类：排队（6020-6022，报位次并禁止无意义重试）、积分耗尽（14018）、
     模型负载（14003，可自动重试）、会话失效（12153）、账号受限（11140 + 措辞）、
     渠道指纹（11128）、上下文超长（11115 → pi 可识别的溢出标记，触发压缩自救）
@@ -177,6 +193,7 @@ pi（openai-completions 内建实现）
 模型目录：/v3/config（App 通道 UA；国内版失败时降级 /v2 旧文档）
 积分查询：/v2/billing/meter/get-user-resource（企业席位走企业表）
 每日签到：/v2/billing/meter/checkin-activity-status → /v2/billing/meter/daily-checkin（国内版）
+自动签到：同一组接口，session_start 补签 + 定时器（1/2/5/15 分钟退避，之后 30 分钟心跳）
 ```
 
 更多实现细节：
@@ -184,20 +201,24 @@ pi（openai-completions 内建实现）
 - **思考档位**：只映射上游为该模型声明过的档位；`off` 档位只在模型声明可关闭思考、且不在实测拒绝名单（9 个模型对 `reasoning_effort: "off"` 回 400，勾上等于每次压缩摘要都失败）时提供。
 - **图片输入**：按厂商文档核验表判定，而不是上游平台侧的 `supportsImages` 声明（真实数据里它对纯文本模型也是 `true`）；未核实的模型不声明 image 输入。
 - **上下文超长**：上游 11115 的错误信息是中文而 pi 的溢出检测读英文，错误消息前置 `prompt is too long (upstream code 11115)`，让 pi 的压缩自救能触发。
+- **桌面端凭据**：App 把 token 加密存放，密钥只能由 App 自己提供。插件先从卸载注册表定位安装目录（因此支持非默认盘符），再在 `versions/<版本>/` 里找到真正的 Electron 二进制 `WorkBuddy-app.exe` 并向它索取密钥；根目录的 `WorkBuddy.exe` 只是启动器，无法应答。
 
 ## 从源码构建
 
 ```bash
-git clone https://github.com/lorlike/pi-provider-workbuddy.git
+git clone https://github.com/guandaxia/pi-provider-workbuddy.git
 cd pi-provider-workbuddy
 npm install
 npm run typecheck   # 类型检查
+npm test            # 单元测试
 npm run build       # 构建到 dist/
 ```
 
 ## 致谢
 
 上游协议（端点、线格式、错误码、渠道闸、DSML 恢复的四道闸纪律）与大量实测结论来自 [dingminhua/dsh-connect-workbuddy](https://github.com/dingminhua/dsh-connect-workbuddy)（MIT），该项目致谢 corrinehu/dsh-workbuddy-connect、Sliverkiss/workbuddy2api 与 hawklithm/workbuddy2api（均 MIT）。感谢这些项目的作者把测量记录写得如此完整。
+
+账号池的换号判定与自动签到的调度规则同样参考了该项目的实测行为。
 
 ## 免责声明
 
