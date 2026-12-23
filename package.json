@@ -1,17 +1,17 @@
 {
   "name": "pi-provider-workbuddy",
-  "version": "0.2.0",
-  "description": "Pi extension for WorkBuddy (CodeBuddy) — dual-region providers (CN + Global) with OAuth login, dynamic model catalog with credit multipliers, DSML tool-call recovery, and read-only credit/status commands",
+  "version": "0.3.0",
+  "description": "Pi extension for WorkBuddy (CodeBuddy) — dual-region providers (CN + Global) with OAuth login, dynamic model catalog with credit multipliers, account pool with failover, automatic daily check-in, DSML tool-call recovery, and read-only credit/status commands",
   "type": "module",
   "license": "MIT",
-  "author": "lorlike",
-  "homepage": "https://github.com/lorlike/pi-provider-workbuddy#readme",
+  "author": "guandaxia",
+  "homepage": "https://github.com/guandaxia/pi-provider-workbuddy#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/lorlike/pi-provider-workbuddy.git"
+    "url": "git+https://github.com/guandaxia/pi-provider-workbuddy.git"
   },
   "bugs": {
-    "url": "https://github.com/lorlike/pi-provider-workbuddy/issues"
+    "url": "https://github.com/guandaxia/pi-provider-workbuddy/issues"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/"
