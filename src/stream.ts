@@ -35,6 +35,7 @@ import type { UpstreamErrorKind } from './client.ts'
 import { DsmlStreamBuffer, parseToolCalls, stripMarkup } from './dsml.ts'
 import type { RecoveredToolCall } from './dsml.ts'
 import type { WorkBuddyCredential } from './store.ts'
+import { pickAccount, shouldRotateOn, type PoolMember } from './pool.ts'
 
 const client = new WorkBuddyUpstreamClient()
 
@@ -44,6 +45,22 @@ const client = new WorkBuddyUpstreamClient()
  * applies without a reload.
  */
 export type CredentialResolver = () => Promise<WorkBuddyCredential>
+
+/**
+ * Supplies the accounts that may serve a request, in the order they should
+ * be tried, and records what happened to each.
+ *
+ * Absent means the pool is not in play: the single resolved credential
+ * serves every request and failures are reported as they are.
+ */
+export interface PoolResolver {
+  /** The accounts that may serve, best first. */
+  candidates(): Promise<PoolMember[]>
+  /** Record an account-level failure so the next request skips it. */
+  recordFailure(accountId: string, kind: string, detail?: string): void
+  /** Forget an account's failure - it is known to work again. */
+  clearFailure(accountId: string): void
+}
 
 function placeholderMessage(model: Model<Api>, errorMessage: string, aborted: boolean): AssistantMessage {
   return {
@@ -77,13 +94,19 @@ function placeholderMessage(model: Model<Api>, errorMessage: string, aborted: bo
  */
 export function createWorkBuddyStream(
   resolveCredential: CredentialResolver,
+  pool?: PoolResolver,
 ): (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => AssistantMessageEventStream {
   return (model, context, options) => {
     const stream = createAssistantMessageEventStream()
 
     void (async () => {
       try {
-        const credential = await resolveCredential()
+        // The accounts that may serve this request, best first. Without a
+        // pool there is exactly one: the resolved credential, and a failure
+        // is reported as it is.
+        const members = await (pool === undefined
+          ? [{ id: 'single', credential: await resolveCredential(), expiresAtMs: 0 }] as PoolMember[]
+          : await pool.candidates())
 
         // The DSML gate rides on the request's own tool declarations, read
         // from the transcript's system messages (the same source the inner
@@ -106,9 +129,13 @@ export function createWorkBuddyStream(
           : undefined
 
         const { chatHeadersFor, upstreamBaseFor } = await import('./wire.ts')
-        const headers = chatHeadersFor(credential)
-        const base = upstreamBaseFor(credential)
         const upstream = new WorkBuddyUpstreamClient()
+
+        // Which account is serving right now. It starts as the best-ranked
+        // member and moves on only when a failure says the ACCOUNT is at
+        // fault.
+        let serving = members[0]
+        let attempted = 0
 
         // Delegate to the built-in openai-completions implementation and
         // overlay the WorkBuddy specifics through its seams: headers carry
@@ -118,43 +145,75 @@ export function createWorkBuddyStream(
         const innerOptions: SimpleStreamOptions = {
           ...options,
           apiKey: 'workbuddy-managed',
-          headers,
+          headers: chatHeadersFor(serving.credential),
           onPayload: (payload: unknown) => {
             const params = payload as Record<string, unknown>
             params['stream'] = true
             return params
           },
-          fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+          fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
             const bodyJson = typeof init?.body === 'string' ? init.body : ''
             const prepared = prepareChatBody(bodyJson)
             const signal = init?.signal ?? options?.signal
-            const result = await upstream.chatStream(credential, prepared, signal)
-            if (!result.ok) {
+
+            // Try this account; on an account-level failure, move to the
+            // next one and try the SAME request again.
+            for (;;) {
+              const credential = serving.credential
+              // The URL and the headers are rebuilt for the account that is
+              // serving now: the gateway base follows the credential's own
+              // domain, so a rotated account may need a different host.
+              const target = new URL(upstreamBaseFor(credential))
+              const source = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+              target.pathname = source.pathname
+              target.search = source.search
+
+              const merged = new Headers(init?.headers)
+              for (const [name, value] of Object.entries(chatHeadersFor(credential))) merged.set(name, value)
+
+              const result = await upstream.chatStream(credential, prepared, signal, target.href, merged)
+              if (result.ok) {
+                // Post-process the SSE stream: recover DSML tool calls
+                // written into delta.content before the inner api parses
+                // the frames.
+                if (buffer === undefined || result.response === undefined) {
+                  return result.response ?? new Response(null, { status: 200 })
+                }
+                return transformSse(result.response, buffer)
+              }
+
               const kind: UpstreamErrorKind = result.kind ?? 'server'
               const status = KIND_STATUS[kind]
               const message = failureMessage(kind, result.status, result.message ?? '')
-              const error = new Error(message) as Error & { status?: number; headers?: Headers }
-              error.status = status
-              const responseHeaders = new Headers()
-              // A queue is a 429 in the sense the host understands, but
-              // retrying a position in the thousands only spends real
-              // requests: tell every retrying client not to.
-              if (kind === 'model_queue') responseHeaders.set('x-should-retry', 'false')
-              error.headers = responseHeaders
-              throw error
+
+              // A failure that is about the REQUEST is not worth another
+              // account: every account would answer the same way, and each
+              // attempt would burn real quota. Report it as it is.
+              const mayRotate = pool !== undefined && shouldRotateOn(kind) && attempted + 1 < members.length
+              if (!mayRotate) {
+                const error = new Error(message) as Error & { status?: number; headers?: Headers }
+                error.status = status
+                const responseHeaders = new Headers()
+                // A queue is a 429 in the sense the host understands, but
+                // retrying a position in the thousands only spends real
+                // requests: tell every retrying client not to.
+                if (kind === 'model_queue') responseHeaders.set('x-should-retry', 'false')
+                error.headers = responseHeaders
+                throw error
+              }
+
+              // The account is at fault: record it so the next request
+              // starts from an account that is known to work, and move on.
+              pool.recordFailure(serving.id, kind, result.message)
+              attempted++
+              serving = members[attempted]!
             }
-            // Post-process the SSE stream: recover DSML tool calls written
-            // into delta.content before the inner api parses the frames.
-            if (buffer === undefined || result.response === undefined) {
-              return result.response ?? new Response(null, { status: 200 })
-            }
-            return transformSse(result.response, buffer)
           }) as typeof fetch,
         }
 
         const { openAICompletionsApi } = await import('@earendil-works/pi-ai/compat')
         const api = openAICompletionsApi()
-        const inner = api.streamSimple({ ...model, baseUrl: base }, context, innerOptions)
+        const inner = api.streamSimple({ ...model, baseUrl: upstreamBaseFor(serving.credential) }, context, innerOptions)
         for await (const event of inner) stream.push(event)
         stream.end()
       } catch (error) {

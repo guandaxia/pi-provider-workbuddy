@@ -33,6 +33,7 @@ import { WorkBuddyCredentialStore } from './store.ts'
 import type { WorkBuddyUpstreamModel } from './store.ts'
 import { WorkBuddyUpstreamClient, prepareChatBody } from './client.ts'
 import { createWorkBuddyStream } from './stream.ts'
+import type { PoolResolver } from './stream.ts'
 import { oauthPoll, oauthStart, regionOfOAuthAccount } from './oauth.ts'
 import { CN_CHAT_BASE, GLOBAL_BASE, regionOf } from './upstream.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
@@ -42,6 +43,15 @@ import {
   runDailyCheckin,
   saveCheckinRecord,
 } from './checkin.ts'
+import {
+  clearFailure,
+  effectiveMembers,
+  pickAccount,
+  readPoolState,
+  recordFailure,
+  writePoolState,
+  type PoolMember,
+} from './pool.ts'
 
 const PROVIDER_IDS: Readonly<Record<WorkBuddyRegion, string>> = {
   cn: 'workbuddy',
@@ -71,6 +81,61 @@ function storeFor(region: WorkBuddyRegion): WorkBuddyCredentialStore {
     stores.set(region, store)
   }
   return store
+}
+
+/**
+ * The pool resolver for one region.
+ *
+ * With the pool disabled it yields exactly the one account the user picked
+ * (or the only account there is), so a failure is reported as it is and
+ * nothing is rotated. With it enabled it yields the ranked members.
+ */
+function poolResolverFor(region: WorkBuddyRegion): PoolResolver {
+  return {
+    async candidates(): Promise<PoolMember[]> {
+      const store = storeFor(region)
+      const state = readPoolState(region)
+      const members = await store.poolMembers()
+      if (!state.enabled) {
+        const picked = pickAccount(members, Date.now(), state)
+        return picked === undefined ? [] : [picked]
+      }
+      const memberIds = new Set(state.memberIds)
+      const poolMembers = members.filter(member => memberIds.has(member.id))
+      // The ranking is applied here so the stream tries the best account
+      // first and moves down the list on a failure.
+      const ordered = pickAccount(poolMembers, Date.now(), { ...state, enabled: true })
+      if (ordered !== undefined) {
+        const rest = poolMembers.filter(member => member.id !== ordered.id)
+        return [ordered, ...rest]
+      }
+      return []
+    },
+    recordFailure(accountId: string, kind: string, detail?: string): void {
+      const state = readPoolState(region)
+      writePoolState(region, recordFailure(state, accountId, poolFailureKind(kind), detail))
+    },
+    clearFailure(accountId: string): void {
+      const state = readPoolState(region)
+      writePoolState(region, clearFailure(state, accountId))
+    },
+  }
+}
+
+/**
+ * Map an upstream error kind onto the pool's exclusion vocabulary.
+ *
+ * The kinds that never reach here are the ones the pool does not rotate on.
+ */
+function poolFailureKind(kind: string): 'rate-limited' | 'credits-exhausted' | 'credential-rejected' | 'account-restricted' | 'transport' | 'model-missing' {
+  switch (kind) {
+    case 'hard_credit': return 'credits-exhausted'
+    case 'soft_rate': return 'rate-limited'
+    case 'session_dead': return 'credential-rejected'
+    case 'account_restricted': return 'account-restricted'
+    case 'not_found': return 'model-missing'
+    default: return 'transport'
+  }
 }
 
 /** Model display name: bare name, or `name · x0.79` with the parsed multiplier. */
@@ -156,7 +221,7 @@ async function fetchCatalog(region: WorkBuddyRegion, force = false): Promise<rea
 
 export default async function (pi: ExtensionAPI) {
   const streamFor = (region: WorkBuddyRegion) =>
-    createWorkBuddyStream(async () => storeFor(region).resolve())
+    createWorkBuddyStream(async () => storeFor(region).resolve(), poolResolverFor(region))
 
   const registerRegion = (region: WorkBuddyRegion, models: readonly WorkBuddyUpstreamModel[]) => {
     pi.registerProvider(PROVIDER_IDS[region], {
@@ -402,6 +467,158 @@ export default async function (pi: ExtensionAPI) {
         catalogs.delete(region)
       }
       await ctx.ui.notify(`已清除 ${regions.map(region => PROVIDER_IDS[region]).join(', ')} 的本地凭据（不影响桌面端登录）`, 'info')
+    },
+  })
+
+  // Account pool -------------------------------------------------------------
+
+  pi.registerCommand('workbuddy.pool', {
+    description: '查看/开关账号池：/workbuddy.pool [on|off|add|rm|use <账号>]',
+    handler: async (args, ctx) => {
+      const parts = args.trim().split(/\s+/).filter(part => part !== '')
+      const region: WorkBuddyRegion = parts[0] === 'global' ? 'global' : 'cn'
+      const action = parts[0] === 'cn' || parts[0] === 'global' ? parts[1] : parts[0]
+      const store = storeFor(region)
+      const state = readPoolState(region)
+      const members = await store.poolMembers()
+
+      const describe = (): string => {
+        const lines: string[] = []
+        lines.push(`${PROVIDER_NAMES[region]} 账号池：${state.enabled ? '已开启（由账号池为每次请求挑号）' : '已关闭（你选的账号服务每一次请求）'}`)
+        if (members.length === 0) {
+          lines.push('  本区没有可用账号，请先运行 /login ' + PROVIDER_IDS[region])
+          return lines.join('\n')
+        }
+        lines.push('  账号：')
+        for (const member of members) {
+          const inPool = state.memberIds.includes(member.id)
+          const selected = state.selectedId === member.id
+          const failure = member.failure
+          const note = failure === undefined
+            ? ''
+            : failure.untilMs === 0
+              ? `，已记录失败（${failure.kind}，需手动测试才回池）`
+              : `，已记录失败（${failure.kind}，${Math.max(0, Math.ceil((failure.untilMs - Date.now()) / 60000))} 分钟后回池）`
+          lines.push(`    ${member.id.slice(0, 8)}  ${member.credential.nickname ?? member.credential.displayName ?? member.credential.uid ?? '(未命名)'}`
+            + `${inPool ? ' [在池中]' : ''}${selected ? ' [当前使用]' : ''}${note}`)
+        }
+        if (!state.enabled) {
+          const picked = members.find(member => member.id === state.selectedId)
+          lines.push(`  当前使用：${picked === undefined ? '未指定（将使用唯一账号）' : picked.id.slice(0, 8)}`)
+        }
+        return lines.join('\n')
+      }
+
+      if (action === undefined || action === '' || action === 'status' || action === 'list') {
+        await ctx.ui.notify(describe(), 'info')
+        return
+      }
+
+      if (action === 'on' || action === 'off') {
+        if (action === 'on' && state.memberIds.length === 0 && members.length > 0) {
+          // Enabling with nobody checked in would silently serve nothing.
+          // Put every known account in the pool, which is what the user
+          // asked for by turning it on.
+          writePoolState(region, { ...state, enabled: true, memberIds: members.map(member => member.id) })
+        } else {
+          writePoolState(region, { ...state, enabled: action === 'on' })
+        }
+        const next = readPoolState(region)
+        await ctx.ui.notify(
+          next.enabled
+            ? `${PROVIDER_NAMES[region]} 账号池已开启：${next.memberIds.length} 个账号参与挑号。只有可换号的失败才换下一个——请求不合法、模型繁忙、平台排队、渠道校验这四类不换。`
+            : `${PROVIDER_NAMES[region]} 账号池已关闭：你选的账号服务每一次请求，失败如实报错。`,
+          'info',
+        )
+        return
+      }
+
+      if (action === 'add' || action === 'rm') {
+        const target = parts.find(part => part !== 'cn' && part !== 'global' && part !== action)
+        if (target === undefined) {
+          await ctx.ui.notify(`用法：/workbuddy.pool ${action} <账号id 前8位>`, 'warning')
+          return
+        }
+        const member = members.find(item => item.id.startsWith(target))
+        if (member === undefined) {
+          await ctx.ui.notify(`没有找到账号 ${target}`, 'warning')
+          return
+        }
+        const memberIds = action === 'add'
+          ? [...new Set([...state.memberIds, member.id])]
+          : state.memberIds.filter(id => id !== member.id)
+        writePoolState(region, { ...state, memberIds })
+        await ctx.ui.notify(
+          action === 'add'
+            ? `${member.id.slice(0, 8)} 已加入账号池（当前 ${memberIds.length} 个）`
+            : `${member.id.slice(0, 8)} 已移出账号池（当前 ${memberIds.length} 个）`,
+          'info',
+        )
+        return
+      }
+
+      if (action === 'use') {
+        const target = parts.find(part => part !== 'cn' && part !== 'global' && part !== action)
+        if (target === undefined) {
+          await ctx.ui.notify('用法：/workbuddy.pool use <账号id 前8位>', 'warning')
+          return
+        }
+        const member = members.find(item => item.id.startsWith(target))
+        if (member === undefined) {
+          await ctx.ui.notify(`没有找到账号 ${target}`, 'warning')
+          return
+        }
+        writePoolState(region, { ...state, selectedId: member.id })
+        await ctx.ui.notify(
+          state.enabled
+            ? `已指定账号 ${member.id.slice(0, 8)}，但账号池开启时实际服务者由排序决定。`
+            : `已指定账号 ${member.id.slice(0, 8)}：它服务每一次请求，失败如实报错。`,
+          'info',
+        )
+        return
+      }
+
+      await ctx.ui.notify('用法：/workbuddy.pool [cn|global] [on|off|add <id>|rm <id>|use <id>]', 'warning')
+    },
+  })
+
+  pi.registerCommand('workbuddy.pool.sign', {
+    description: '给账号池中所有账号签到（仅国内版）',
+    handler: async (args, ctx) => {
+      const target = args.trim().toLowerCase()
+      if (target === 'global') {
+        await ctx.ui.notify('国际版没有每日签到活动', 'warning')
+        return
+      }
+      const state = readPoolState('cn')
+      const members = await storeFor('cn').poolMembers()
+      const targets = effectiveMembers(members, state)
+      if (targets.length === 0) {
+        await ctx.ui.notify('账号池为空：没有勾选任何账号，拒绝执行（空池绝不退化成对全部账号执行）。', 'warning')
+        return
+      }
+      const lines: string[] = []
+      for (const member of targets) {
+        const day = beijingDay()
+        try {
+          const result = await runDailyCheckin(member.credential)
+          if (result.outcome !== 'failed') {
+            saveCheckinRecord('cn', member.credential, {
+              day,
+              at: Date.now(),
+              outcome: result.outcome,
+              ...(result.credit === undefined ? {} : { credit: result.credit }),
+              ...(result.streakDays === undefined ? {} : { streakDays: result.streakDays }),
+              ...(result.message === '' ? {} : { message: result.message }),
+            })
+          }
+          lines.push(`  ${member.id.slice(0, 8)}：${result.message}`)
+        } catch (error) {
+          // One account's failure marks only that row; the batch continues.
+          lines.push(`  ${member.id.slice(0, 8)}：失败（${error instanceof Error ? error.message : String(error)}）`)
+        }
+      }
+      await ctx.ui.notify(`账号池签到（北京时间 ${beijingDay()}，共 ${targets.length} 个账号）：\n${lines.join('\n')}`, 'info')
     },
   })
 }

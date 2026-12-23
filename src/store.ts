@@ -19,12 +19,14 @@ import {
   readVaultAccounts,
   saveOwnCredential,
   saveVaultAccount,
+  workbuddyAccountId,
   type ReadCredentialResult,
   type WorkBuddyCredential,
 } from './auth.ts'
 import { CHAT_PATH, chatBase, JSON_TIMEOUT_MS, REFRESH_PATH, regionOf } from './upstream.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
 import { readAtRestKey } from './at-rest.ts'
+import { readPoolState, type PoolMember, type PoolState } from './pool.ts'
 
 export interface WorkBuddyAuthStatus {
   region: WorkBuddyRegion
@@ -121,6 +123,45 @@ export class WorkBuddyCredentialStore {
   /** Invalidate the cached resolution (after a credential rejection). */
   invalidate(): void {
     this.resolved.delete(this.region)
+  }
+
+  /**
+   * Every account this region knows about, as pool members.
+   *
+   * The members are the accounts already held locally - the plugin's own
+   * refreshed copy, the desktop app's live session, and the OAuth vault.
+   * The pool stores no credential of its own.
+   */
+  async poolMembers(): Promise<PoolMember[]> {
+    const own = readOwnCredential(this.region)
+    const desktop = await this.readDesktop()
+    const vault = readVaultAccounts(this.region)
+
+    const byId = new Map<string, PoolMember>()
+    const add = (credential: WorkBuddyCredential): void => {
+      const id = workbuddyAccountId(credential)
+      if (byId.has(id)) return
+      byId.set(id, {
+        id,
+        credential,
+        expiresAtMs: credential.expiresAtMs,
+      })
+    }
+    if (own !== undefined) add(own)
+    if (desktop?.credential !== undefined) add(desktop.credential)
+    for (const credential of vault.values()) add(credential)
+
+    const state = readPoolState(this.region)
+    for (const member of byId.values()) {
+      const failure = state.failures[member.id]
+      if (failure !== undefined) member.failure = failure
+    }
+    return [...byId.values()]
+  }
+
+  /** The pool's persisted state for this region. */
+  poolState(): PoolState {
+    return readPoolState(this.region)
   }
 
   /** Run the OAuth flow's collected account through the vault + selection. */

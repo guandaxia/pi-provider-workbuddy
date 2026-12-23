@@ -492,17 +492,26 @@ function envelopeData(document: Record<string, unknown>): Record<string, unknown
  * refreshes apply on the next call.
  */
 export class WorkBuddyUpstreamClient {
-  /** POST the chat endpoint; a successful answer is the raw SSE response. */
+  /**
+   * POST the chat endpoint; a successful answer is the raw SSE response.
+   *
+   * `url` and `headers` may be supplied by the caller when the request is
+   * being retried against a DIFFERENT account: the gateway base follows the
+   * credential's own domain, so a rotated account may need another host and
+   * another identity header set.
+   */
   async chatStream(
     credential: WorkBuddyCredential,
     bodyJson: string,
     signal?: AbortSignal,
+    url?: string,
+    headers?: HeadersInit,
   ): Promise<WorkBuddyChatResult> {
     let response: Response
     try {
-      response = await fetch(`${chatBase(credential)}${CHAT_PATH}`, {
+      response = await fetch(url ?? `${chatBase(credential)}${CHAT_PATH}`, {
         method: 'POST',
-        headers: chatHeaders(credential),
+        headers: headers ?? chatHeaders(credential),
         body: bodyJson,
         ...(signal === undefined ? {} : { signal }),
       })
