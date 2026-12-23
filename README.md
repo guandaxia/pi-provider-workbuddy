@@ -28,23 +28,33 @@
 
 ## 安装
 
-**方式一：从 npm 安装（推荐）**
-
-```bash
-pi install npm:pi-provider-workbuddy
-```
-
-**方式二：从 GitHub 安装**
-
 ```bash
 pi install git:github.com/guandaxia/pi-provider-workbuddy
 ```
 
 安装完成后重启 pi（或运行 `/reload`），然后运行 `pi list` 确认 `pi-provider-workbuddy` 出现在列表里。
 
-> **用 fork 安装可以拿到账号池与自动签到。** npm 上的 `0.2.0` 还没有这两项功能；
-> fork 的 `main` 分支已经包含。账号池与自动签到都能用，但只在你**显式勾选账号**并
-> **显式开启开关**之后才会生效——插件不替你做决定。
+> **本 fork 是当前唯一安装来源。** npm 上的 `pi-provider-workbuddy` 是 0.2.0，
+> 还没有账号池与自动签到这两项功能——从 npm 装会拿到旧版。
+
+**已经装过 npm 版？先删掉再装。** pi 按来源识别包：npm 包的身份是 `npm:<包名>`，
+git 包的身份是 `git:<host>/<path>`，两者不同**不会自动去重**，同时留着会加载两份
+插件（provider 重名、命令重复注册、模型目录打架）。
+
+```bash
+pi remove npm:pi-provider-workbuddy
+pi install git:github.com/guandaxia/pi-provider-workbuddy
+```
+
+**网络不通？** git 包要能访问 GitHub。如果你的网络需要代理，给 git 配上就行——
+git 自己读这个配置，不依赖进程继承环境变量：
+
+```bash
+git config --global http.proxy http://127.0.0.1:7890
+git config --global https.proxy http://127.0.0.1:7890
+```
+
+装完之后 `pi update --extensions` 就能把 fork 更新到最新提交。
 
 ## 快速开始
 

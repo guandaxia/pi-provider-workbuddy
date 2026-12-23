@@ -1,9 +1,15 @@
 name: Publish to npm
 
+# Manual dispatch only. The npm registry is the UPSTREAM author's channel;
+# this fork is installed from git, so a tag pushed here must not publish on
+# its own. Trigger it by hand when a release is actually intended.
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish (e.g. v0.3.0)'
+        required: true
+        type: string
 
 jobs:
   publish:
@@ -13,6 +19,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - uses: actions/setup-node@v4
         with:
@@ -26,14 +34,17 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Test
+        run: npm test
+
       - name: Build
         run: npm run build
 
       - name: Verify package version matches tag
         run: |
           PKG_VERSION="v$(node -p "require('./package.json').version")"
-          if [ "$PKG_VERSION" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error::package.json version ($PKG_VERSION) does not match tag (${GITHUB_REF_NAME})"
+          if [ "$PKG_VERSION" != "${{ inputs.tag }}" ]; then
+            echo "::error::package.json version ($PKG_VERSION) does not match tag (${{ inputs.tag }})"
             exit 1
           fi
 
@@ -43,13 +54,13 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Create GitHub Release
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        run: gh release create "${{ inputs.tag }}" --generate-notes --verify-tag
         env:
           GH_TOKEN: ${{ github.token }}
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ github.ref_name }}
+          name: dist-${{ inputs.tag }}
           path: dist/
           retention-days: 30
