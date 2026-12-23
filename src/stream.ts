@@ -32,6 +32,7 @@ import {
 
 import { WorkBuddyUpstreamClient, prepareChatBody, declaredTools, failureMessage, KIND_STATUS, classifyUpstreamError } from './client.ts'
 import type { UpstreamErrorKind } from './client.ts'
+import { CHAT_PATH } from './upstream.ts'
 import { DsmlStreamBuffer, parseToolCalls, stripMarkup } from './dsml.ts'
 import type { RecoveredToolCall } from './dsml.ts'
 import type { WorkBuddyCredential } from './store.ts'
@@ -172,10 +173,17 @@ export function createWorkBuddyStream(
               // The URL and the headers are rebuilt for the account that is
               // serving now: the gateway base follows the credential's own
               // domain, so a rotated account may need a different host.
+              //
+              // The PATH is the upstream's own chat path, NOT the path the
+              // SDK happened to build. The SDK's OpenAI client appends its
+              // own `/chat/completions` to the base URL, so inheriting that
+              // path would ask the gateway for `.../chat/completions` -
+              // which the CN gateway answers with the web console's HTML
+              // page, not an SSE stream. The result is a 200 that carries no
+              // `finish_reason`, which pi reports as "Stream ended without
+              // finish_reason" with no output at all.
               const target = new URL(upstreamBaseFor(credential))
-              const source = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
-              target.pathname = source.pathname
-              target.search = source.search
+              target.pathname = CHAT_PATH
 
               const merged = new Headers(init?.headers)
               for (const [name, value] of Object.entries(chatHeadersFor(credential))) merged.set(name, value)
