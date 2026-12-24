@@ -406,7 +406,10 @@ function checkinRecordPath(): string {
   return join(pluginDataDir(), 'workbuddy-checkin.json')
 }
 
-function recordKey(region: WorkBuddyRegion, credential: Pick<WorkBuddyCredential, 'uin' | 'uid'>): string {
+function recordKey(
+  region: WorkBuddyRegion,
+  credential: Pick<WorkBuddyCredential, 'uin' | 'uid' | 'accessToken'>,
+): string {
   return `${region}|${workbuddyAccountId(credential)}`
 }
 
@@ -430,7 +433,7 @@ function readRecords(): CheckinFile {
 /** Persist one account's answer for the day (atomic write-then-rename). */
 export function saveCheckinRecord(
   region: WorkBuddyRegion,
-  credential: Pick<WorkBuddyCredential, 'uin' | 'uid'>,
+  credential: Pick<WorkBuddyCredential, 'uin' | 'uid' | 'accessToken'>,
   record: CheckinRecord,
 ): void {
   const file = readRecords()
@@ -453,7 +456,7 @@ export function saveCheckinRecord(
 /** The last recorded answer for one account, whatever day it belongs to. */
 export function readCheckinRecord(
   region: WorkBuddyRegion,
-  credential: Pick<WorkBuddyCredential, 'uin' | 'uid'>,
+  credential: Pick<WorkBuddyCredential, 'uin' | 'uid' | 'accessToken'>,
 ): CheckinRecord | undefined {
   return readRecords()[recordKey(region, credential)]
 }

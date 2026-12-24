@@ -17,6 +17,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { uidFromAccessToken } from './auth.ts'
 import { regionOf } from './upstream.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
 
@@ -226,6 +227,13 @@ async function collectAccount(
     // Display metadata; its absence must not fail a login already in hand.
   }
   const refresh = firstString(tokenData, ['refreshToken', 'refresh_token', 'RefreshToken'])
+  // The account endpoint answers with nothing on the current upstream, so
+  // the profile may carry no identity at all. The TOKEN does: its `sub`
+  // claim is the user id, and without it the plugin would send
+  // `X-No-User-Id: 1` - a shape no real client sends - and two different
+  // accounts would collapse onto one id in the account pool.
+  const uid = firstString(profile, ['uid', 'Uid', 'userId', 'UserID'])
+    || uidFromAccessToken(accessToken)
   return {
     accessToken,
     refreshToken: refresh,
@@ -233,7 +241,7 @@ async function collectAccount(
     // The token's own domain comes first: it decides which gateway accepts
     // this credential. The profile echo is only a fallback.
     domain: domain !== '' ? domain : firstString(profile, ['domain', 'Domain']),
-    uid: firstString(profile, ['uid', 'Uid', 'userId', 'UserID']),
+    uid: uid ?? '',
     ...optionalString(profile, ['nickname', 'NickName', 'ScreenName']) === undefined ? {} : { nickname: optionalString(profile, ['nickname', 'NickName', 'ScreenName'])! },
     ...optionalString(profile, ['uin', 'Uin']) === undefined ? {} : { uin: optionalString(profile, ['uin', 'Uin'])! },
     ...optionalString(profile, ['enterpriseId', 'EnterpriseId']) === undefined ? {} : { enterpriseId: optionalString(profile, ['enterpriseId', 'EnterpriseId'])! },

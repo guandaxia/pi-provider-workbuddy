@@ -137,9 +137,21 @@ function nonEmpty(value: unknown): string | undefined {
 /**
  * Stable account id derived from `uin` (or `uid` when uin is absent).
  * Never the raw identifier: `uin`/`uid` are opaque and may leak into logs.
+ *
+ * An account with NEITHER identifier hashes the empty string, which is the
+ * same value for every such account - so two of them would collide in the
+ * vault and in the account pool, one silently shadowing the other. The
+ * access token is used as the basis instead: it is unique per session, and
+ * the hash keeps the identifier opaque.
  */
-export function workbuddyAccountId(credential: Pick<WorkBuddyCredential, 'uin' | 'uid'>): string {
-  const basis = credential.uin !== undefined && credential.uin !== '' ? credential.uin : credential.uid
+export function workbuddyAccountId(
+  credential: Pick<WorkBuddyCredential, 'uin' | 'uid' | 'accessToken'>,
+): string {
+  const basis = credential.uin !== undefined && credential.uin !== ''
+    ? credential.uin
+    : credential.uid !== undefined && credential.uid !== ''
+      ? credential.uid
+      : credential.accessToken
   return createHash('sha256').update(basis).digest('hex').slice(0, 16)
 }
 
@@ -194,12 +206,15 @@ export function parseWorkBuddyAuth(
   // app's session, whatever read it.
   const stated = document['owner']
   const owner = isWorkBuddyCredentialOwner(stated) ? stated : ownerOfSource(source)
+  const uid = (openField !== undefined ? openField(identity['uid']) : asString(identity['uid']))
+    ?? uidFromAccessToken(accessToken)
+    ?? ''
   return {
     accessToken,
     refreshToken: refreshToken ?? '',
     expiresAtMs,
     domain: (openField !== undefined ? openField(auth['domain']) : asString(auth['domain'])) ?? '',
-    uid: (openField !== undefined ? openField(identity['uid']) : asString(identity['uid'])) ?? '',
+    uid,
     ...optionalField('enterpriseId', openField !== undefined ? openField(identity['enterpriseId']) : asString(identity['enterpriseId'])),
     ...optionalField('nickname', openField !== undefined ? openField(identity['nickname']) : asString(identity['nickname'])),
     ...optionalField('displayName', openField !== undefined ? openField(identity['displayName']) : asString(identity['displayName'])),
@@ -207,6 +222,46 @@ export function parseWorkBuddyAuth(
     source,
     filePath,
     owner,
+  }
+}
+
+/**
+ * The user id carried by an access token.
+ *
+ * The OAuth flow's account endpoint answers with nothing on the current
+ * upstream (it replies `12151:not choose login account` for ANY
+ * credential), so the plugin never learns the uid from the profile and
+ * falls back to the TOKEN. The access token is a JWT whose `sub` claim is
+ * the user id - the same value the desktop app's file carries in
+ * `account.uid`.
+ *
+ * Without it the plugin sends `X-No-User-Id: 1` instead of `X-User-Id`,
+ * which is a shape no real client sends, and every account that shares
+ * one session collapses onto the same (empty) id - the account pool then
+ * treats two different accounts as one.
+ *
+ * The token is read, never verified: the claim is used as an identifier
+ * for the request headers and for de-duplication, and the UPSTREAM is the
+ * one that decides whether the token is acceptable. A forged token would
+ * gain nothing here - it would still be refused at the gateway.
+ */
+export function uidFromAccessToken(accessToken: string): string | undefined {
+  const parts = accessToken.split('.')
+  if (parts.length < 2) return undefined
+  try {
+    const padded = parts[1]!.replace(/-/g, '+').replace(/_/g, '/')
+    const json = Buffer.from(padded, 'base64').toString('utf8')
+    const parsed = JSON.parse(json) as Record<string, unknown>
+    const sub = parsed['sub']
+    if (typeof sub !== 'string' || sub === '') return undefined
+    // A `sub_type` of anything but "user" is not a user id (an enterprise
+    // or a service account would carry something else).
+    const type = parsed['sub_type']
+    if (typeof type === 'string' && type !== '' && type !== 'user') return undefined
+    return sub
+  } catch {
+    // Not a JWT, or not base64, or not JSON. No uid from the token.
+    return undefined
   }
 }
 
