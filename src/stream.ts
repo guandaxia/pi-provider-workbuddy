@@ -96,6 +96,8 @@ function placeholderMessage(model: Model<Api>, errorMessage: string, aborted: bo
 export function createWorkBuddyStream(
   resolveCredential: CredentialResolver,
   pool?: PoolResolver,
+  onSessionDead?: () => void,
+  recover?: () => Promise<WorkBuddyCredential | undefined>,
 ): (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => AssistantMessageEventStream {
   return (model, context, options) => {
     const stream = createAssistantMessageEventStream()
@@ -165,6 +167,10 @@ export function createWorkBuddyStream(
             const bodyJson = typeof init?.body === 'string' ? init.body : ''
             const prepared = prepareChatBody(bodyJson)
             const signal = init?.signal ?? options?.signal
+            // One recovery attempt per request: a second "session dead"
+            // after the re-read means the session really is gone, and
+            // retrying forever would just spin.
+            let recoveredFromDeadSession = false
 
             // Try this account; on an account-level failure, move to the
             // next one and try the SAME request again.
@@ -202,6 +208,24 @@ export function createWorkBuddyStream(
               const kind: UpstreamErrorKind = result.kind ?? 'server'
               const status = KIND_STATUS[kind]
               const message = failureMessage(kind, result.status, result.message ?? '')
+
+              // A DEAD SESSION means the stored credential is no longer the
+              // live one. The plugin's cache must go, or the next request
+              // would serve the same revoked token again.
+              //
+              // With a SHARED file the re-read IS the recovery: the other
+              // machine has already rotated the pair, and the file - not
+              // the cache - holds the live one. So the request is retried
+              // once with the pair the file now names.
+              if (kind === 'session_dead' && !recoveredFromDeadSession) {
+                recoveredFromDeadSession = true
+                onSessionDead?.()
+                const fresh = await recover?.()
+                if (fresh !== undefined && fresh.accessToken !== credential.accessToken) {
+                  serving = { ...serving, credential: fresh }
+                  continue
+                }
+              }
 
               // A failure that is about the REQUEST is not worth another
               // account: every account would answer the same way, and each

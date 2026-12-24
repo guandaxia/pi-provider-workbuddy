@@ -209,6 +209,71 @@ test('a configured shared file that has not arrived is reported, not hidden', as
   }
 })
 
+test('a dead session is recovered by re-reading the shared file', async () => {
+  // The other machine rotated the pair; this machine's cached copy is the
+  // revoked one. Re-reading the FILE is the recovery - the file holds the
+  // live pair.
+  const dir = tempDir()
+  const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  try {
+    const sharedPath = join(dir, 'shared.cn.json')
+    writeFileAtomic(sharedPath, serializeForFile(sample))
+    process.env['WORKBUDDY_SHARED_AUTH_FILE'] = sharedPath
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+
+    const { WorkBuddyCredentialStore } = await import('../src/store.ts')
+    const store = new WorkBuddyCredentialStore('cn')
+    const first = await store.resolve()
+    assert.equal(first.accessToken, 'at-1')
+
+    // Another machine rotates the pair and writes it back.
+    writeFileAtomic(sharedPath, serializeForFile({
+      ...sample,
+      accessToken: 'at-2',
+      refreshToken: 'rt-2',
+    }))
+
+    // The recovery re-reads the file and adopts the newer pair.
+    const recovered = await store.recoverFromDeadSession()
+    assert.ok(recovered !== undefined)
+    assert.equal(recovered.accessToken, 'at-2')
+    assert.equal(recovered.refreshToken, 'rt-2')
+
+    // And the next resolution serves it.
+    const next = await store.resolve()
+    assert.equal(next.accessToken, 'at-2')
+  } finally {
+    if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('without a shared file there is nothing to recover from', async () => {
+  const dir = tempDir()
+  const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  try {
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+    delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+
+    const { WorkBuddyCredentialStore } = await import('../src/store.ts')
+    const store = new WorkBuddyCredentialStore('cn')
+    // No shared file: the only fix is a new sign-in, so the recovery
+    // reports nothing rather than inventing one.
+    assert.equal(await store.recoverFromDeadSession(), undefined)
+  } finally {
+    if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('the shared path comes from the environment', () => {
   // The environment variable wins over the remembered setting: it is the
   // escape hatch for a path that genuinely differs per shell.

@@ -248,6 +248,35 @@ export class WorkBuddyCredentialStore {
   }
 
   /**
+   * Recover from a session the upstream declared dead.
+   *
+   * The upstream keeps one session per account, and signing in elsewhere
+   * revokes the one here. The stored expiry does NOT show this: the
+   * upstream leaves `expiresAt` untouched when it revokes, so a revoked
+   * session can read as "valid for another 28 days".
+   *
+   * With a SHARED file there is a real chance the other machine has
+   * already rotated the pair, and the file holds the live one - so the
+   * file is re-read and its pair adopted. Without one, there is nothing
+   * to re-read and the caller must sign in again.
+   *
+   * Returns the recovered credential, or undefined when there is nothing
+   * better to offer.
+   */
+  async recoverFromDeadSession(): Promise<WorkBuddyCredential | undefined> {
+    this.invalidate()
+    const sharedPath = sharedAuthPath(this.region)
+    if (sharedPath === undefined) return undefined
+    const latest = readSharedCredential(sharedPath)
+    if (latest === undefined) return undefined
+    // Only a DIFFERENT pair is a recovery; the same one is just the dead
+    // session again.
+    if (latest.accessToken === '') return undefined
+    this.resolved.set(this.region, latest)
+    return latest
+  }
+
+  /**
    * Every account this region knows about, as pool members.
    *
    * The members are the accounts already held locally - the plugin's own

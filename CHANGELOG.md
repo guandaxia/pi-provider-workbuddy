@@ -43,6 +43,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A revoked session no longer reads as "still valid".** The upstream
+  leaves `expiresAt` untouched when it revokes a session, so a revoked
+  credential can claim another 28 days of validity while every request is
+  refused. `/workbuddy.status` now says so when the two disagree, and
+  names the likely cause (the same account signed in elsewhere).
+- **A dead session recovers from the shared file.** When the upstream
+  reports the session dead, the cached credential is dropped and the
+  shared file re-read; if the other machine has already rotated the pair,
+  the newer pair is adopted and the request is retried once. A second
+  refusal after that means the session really is gone.
 - **A credential the plugin did not issue is never renewed.** The
   upstream's refresh token is single-use: presenting it yields a new one
   and invalidates the old one. A refresh token read out of the desktop

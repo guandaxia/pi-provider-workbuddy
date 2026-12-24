@@ -253,7 +253,18 @@ async function fetchCatalog(region: WorkBuddyRegion, force = false): Promise<rea
 
 export default async function (pi: ExtensionAPI) {
   const streamFor = (region: WorkBuddyRegion) =>
-    createWorkBuddyStream(async () => storeFor(region).resolve(), poolResolverFor(region))
+    createWorkBuddyStream(
+      async () => storeFor(region).resolve(),
+      poolResolverFor(region),
+      // The upstream said the session is dead. Drop the cached credential
+      // so the next request re-reads the file - and with a SHARED file that
+      // re-read is the recovery: the other machine has already rotated the
+      // pair, and the file holds the live one.
+      () => storeFor(region).invalidate(),
+      // Adopt the pair the shared file now names, if it is a different
+      // one. Returns undefined when there is nothing better to offer.
+      async () => storeFor(region).recoverFromDeadSession(),
+    )
 
   const registerRegion = (region: WorkBuddyRegion, models: readonly WorkBuddyUpstreamModel[]) => {
     pi.registerProvider(PROVIDER_IDS[region], {
@@ -457,7 +468,17 @@ export default async function (pi: ExtensionAPI) {
           const credits = await client.fetchCredits(credential)
           if (credits.total !== undefined) lines.push(`  积分余额: ${credits.total}`)
         } catch (error) {
-          lines.push(`  积分查询失败: ${error instanceof Error ? error.message : String(error)}`)
+          const message = error instanceof Error ? error.message : String(error)
+          lines.push(`  积分查询失败: ${message}`)
+          // "还有 N 分钟过期" AND "上游已拒绝" can both be true: the stored
+          // expiry is how long the token was SUPPOSED to live, and the
+          // upstream does not rewrite it when it revokes the session. A
+          // line that only shows the expiry therefore reads as "fine" for a
+          // credential that is already dead - so say so here.
+          if (status.expiresAtMs !== undefined && status.expiresAtMs > Date.now()) {
+            lines.push('  ⚠ 上游已拒绝这份凭据（会话已被吊销），但文件里的过期时间还没到——需要重新登录')
+            lines.push(`    常见原因：同一账号在别处重新登录过（桌面端、网页、另一台机器），旧会话被作废。`)
+          }
         }
         // The check-in line stands on its own: credits failing to read says
         // nothing about today's campaign.
