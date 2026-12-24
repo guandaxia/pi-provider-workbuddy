@@ -185,6 +185,30 @@ export class WorkBuddyCredentialStore {
    */
   private async refreshShared(credential: WorkBuddyCredential): Promise<WorkBuddyCredential> {
     const sharedPath = sharedAuthActive(this.region) ? sharedAuthPath(this.region) : undefined
+
+    // BEFORE rotating: is the shared file already holding a NEWER pair?
+    //
+    // This is the guard that keeps two pi instances from killing each
+    // other. The upstream's refresh token is single-use and its reuse
+    // detection revokes the whole family when a rotated token is presented
+    // again - so an instance that refreshes a pair another instance has
+    // already rotated gets BOTH sessions revoked.
+    //
+    // Measured: a session signed in at 14:15 died 96 seconds later while a
+    // second pi instance was running.
+    if (sharedPath !== undefined) {
+      const current = this.readShared(sharedPath)
+      if (current !== undefined && current.accessToken !== credential.accessToken) {
+        const currentIssued = issuedAtMs(current.accessToken)
+        const mineIssued = issuedAtMs(credential.accessToken)
+        if (currentIssued !== 0 && (mineIssued === 0 || currentIssued > mineIssued)) {
+          this.log?.(`workbuddy ${this.region}: adopted the newer credential from the shared file`)
+          this.resolved.set(this.region, current)
+          return current
+        }
+      }
+    }
+
     const rotate = async (): Promise<WorkBuddyCredential> => {
       try {
         const refreshed = await this.refresh(credential)
@@ -217,7 +241,22 @@ export class WorkBuddyCredentialStore {
 
     if (sharedPath === undefined) return await rotate()
     try {
-      return await withFileLock(sharedPath, rotate)
+      return await withFileLock(sharedPath, async () => {
+        // The lock may have been held by ANOTHER instance that rotated the
+        // pair while this one waited. Re-read under the lock: rotating a
+        // pair that is already stale would get the family revoked.
+        const current = this.readShared(sharedPath!)
+        if (current !== undefined && current.accessToken !== credential.accessToken) {
+          const currentIssued = issuedAtMs(current.accessToken)
+          const mineIssued = issuedAtMs(credential.accessToken)
+          if (currentIssued !== 0 && (mineIssued === 0 || currentIssued > mineIssued)) {
+            this.log?.(`workbuddy ${this.region}: adopted the newer credential another instance rotated`)
+            this.resolved.set(this.region, current)
+            return current
+          }
+        }
+        return await rotate()
+      })
     } catch (error) {
       // The lock could not be taken (another machine holds it for longer than
       // the timeout). Re-read the file: the holder may have finished.
@@ -391,10 +430,31 @@ export class WorkBuddyCredentialStore {
     const desktop = await this.readDesktop()
     const vault = readVaultAccounts(this.region)
 
+    // In shared mode the SHARED FILE is the account's one session. A vault
+    // entry that holds an OLDER generation of the same account's token
+    // pair is a second copy of a single-use secret - and the upstream's
+    // reuse detection revokes the whole family when any member of it
+    // presents a rotated refresh token.
+    //
+    // Measured: a sign-in at 14:15 put the new pair in the shared file
+    // while the vault kept the 11:22 one. Two generations of one account
+    // on one machine, and the fresh session died 96 seconds later.
+    //
+    // So in shared mode the vault contributes only entries that are NOT
+    // older than the shared file's.
+    const sharedIssuedAt = shared === undefined ? undefined : issuedAtMs(shared.accessToken)
+
     const byId = new Map<string, PoolMember>()
     const add = (credential: WorkBuddyCredential): void => {
       const id = workbuddyAccountId(credential)
       if (byId.has(id)) return
+      if (sharedIssuedAt !== undefined && shared !== undefined) {
+        const issued = issuedAtMs(credential.accessToken)
+        // A vault copy issued BEFORE the shared file's is a stale
+        // generation of the same account: it is not a second account, it
+        // is a second copy of a dead one.
+        if (issued !== 0 && issued < sharedIssuedAt) return
+      }
       byId.set(id, {
         id,
         credential,
@@ -422,18 +482,31 @@ export class WorkBuddyCredentialStore {
   /** Run the OAuth flow's collected account through the vault + selection. */
   acceptOAuthCredential(credential: WorkBuddyCredential): string {
     const owned: WorkBuddyCredential = { ...credential, owner: 'plugin' }
-    // A shared credential file IS the account's session, so a sign-in has to
-    // land there: the other machine reads that file, and a session that
-    // exists only in this machine's vault would be the second, competing
-    // session the shared file exists to avoid.
+    // The vault is written TOO, even in shared mode.
+    //
+    // Leaving it out leaves a copy of the PREVIOUS generation of the
+    // token pair on disk, and the upstream's reuse detection revokes the
+    // whole family when any member of it presents a rotated refresh token.
+    // Measured: a sign-in at 14:15 left the 11:22 vault entry in place
+    // while the shared file got the new pair - two copies of two
+    // generations, and the fresh session died 96 seconds later.
+    //
+    // The entry is keyed by the account id, so this REPLACES that
+    // account's entry. Other accounts - a different WorkBuddy login on
+    // the same machine - have their own sessions and are untouched.
+    const accountId = workbuddyAccountId(owned)
+    saveVaultAccount(this.region, owned)
+
+    // The shared file is the account's session when one is configured: the
+    // other machine reads that file, and a session that exists only in
+    // this machine's vault would be the second, competing session the
+    // shared file exists to avoid.
     const sharedPath = sharedAuthActive(this.region) ? sharedAuthPath(this.region) : undefined
     if (sharedPath !== undefined) {
       writeFileAtomic(sharedPath, serializeForFile(owned))
-    } else {
-      saveVaultAccount(this.region, owned)
     }
     this.resolved.set(this.region, owned)
-    return workbuddyAccountId(owned)
+    return accountId
   }
 
   private needsRefresh(credential: WorkBuddyCredential): boolean {
@@ -520,6 +593,23 @@ export class WorkBuddyCredentialStore {
       unknown: 3,
     }
     const sourceRank: Record<WorkBuddyCredential['source'], number> = { plugin: 0, oauth: 1, desktop: 2, env: 3 }
+    // A shared file is the account's ONE session, so nothing older than it
+    // may serve: a stale copy of the same account is a dead generation, and
+    // presenting its refresh token would get the live one revoked too.
+    // The shared file itself always wins.
+    if (shared !== undefined) {
+      const sharedIssued = issuedAtMs(shared.accessToken)
+      if (sharedIssued !== 0) {
+        const stale = candidates.filter(candidate =>
+          candidate.accessToken !== shared.accessToken
+          && issuedAtMs(candidate.accessToken) !== 0
+          && issuedAtMs(candidate.accessToken) < sharedIssued)
+        for (const candidate of stale) {
+          const index = candidates.indexOf(candidate)
+          if (index >= 0) candidates.splice(index, 1)
+        }
+      }
+    }
     return candidates.sort((a, b) => ownerRank[this.ownerOf(a)] - ownerRank[this.ownerOf(b)]
       || sourceRank[a.source] - sourceRank[b.source]
       || b.expiresAtMs - a.expiresAtMs)[0]

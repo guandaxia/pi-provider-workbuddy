@@ -22,6 +22,7 @@ import { lockPathFor, withFileLock, writeFileAtomic } from '../src/credential-fi
 import {
   parseWorkBuddyAuth,
   readSharedCredential,
+  readVaultAccounts,
   serializeForFile,
   sharedAuthActive,
   sharedAuthPath,
@@ -280,6 +281,214 @@ test('without a shared file there is nothing to recover from', async () => {
   } finally {
     if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
     else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a second instance does NOT rotate a pair the first one rotated', async () => {
+  // THE guard that keeps two pi instances from killing each other.
+  //
+  // The upstream's refresh token is single-use, and its reuse detection
+  // revokes the WHOLE token family when a rotated token is presented
+  // again. So an instance that refreshes a pair another instance has
+  // already rotated gets BOTH sessions revoked.
+  //
+  // Measured: a session signed in at 14:15 died 96 seconds later while a
+  // second pi instance was running.
+  //
+  // The store must notice that the shared file already holds a NEWER pair
+  // and adopt it instead of rotating.
+  const dir = tempDir()
+  const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousPi = process.env['PI_CODING_AGENT_DIR']
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  try {
+    const sharedPath = join(dir, 'shared.cn.json')
+    const piDir = join(dir, 'pi')
+    mkdirSync(piDir, { recursive: true })
+
+    const jwt = (iat: number, sub: string): string => {
+      const encode = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
+      return `${encode({ alg: 'RS256' })}.${encode({ iat, sub, sub_type: 'user', exp: iat + 86_400_000 })}.sig`
+    }
+    const now = Math.floor(Date.now() / 1000)
+    const OLD = jwt(now - 3600, 'uid-1')
+    const NEW = jwt(now - 60, 'uid-1')
+
+    // Instance A rotated the pair; the shared file holds the NEW one.
+    writeFileAtomic(sharedPath, serializeForFile({
+      accessToken: NEW,
+      refreshToken: 'rt-new',
+      expiresAtMs: (now - 60 + 86_400_000) * 1000,
+      domain: 'www.codebuddy.cn',
+      uid: 'uid-1',
+      source: 'oauth',
+      owner: 'plugin',
+    }))
+    // Instance B still holds the OLD pair - what it resolved earlier.
+    writeFileSync(join(piDir, 'auth.json'), JSON.stringify({
+      workbuddy: {
+        access: OLD,
+        refresh: 'rt-old',
+        expires: (now - 3600 + 86_400_000) * 1000,
+        domain: 'www.codebuddy.cn',
+        uid: '',
+      },
+    }))
+
+    process.env['WORKBUDDY_SHARED_AUTH_FILE'] = sharedPath
+    process.env['PI_CODING_AGENT_DIR'] = piDir
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+
+    const { WorkBuddyCredentialStore } = await import('../src/store.ts')
+    const store = new WorkBuddyCredentialStore('cn')
+    const resolved = await store.resolve()
+
+    // The newer pair is adopted - and the old one is never presented to
+    // the upstream, so the family is not revoked.
+    assert.equal(resolved.accessToken, NEW)
+    assert.equal(resolved.refreshToken, 'rt-new')
+    // And the shared file is untouched: no rotation happened.
+    const shared = JSON.parse(readFileSync(sharedPath, 'utf8')) as { auth: { accessToken: string } }
+    assert.equal(shared.auth.accessToken, NEW)
+  } finally {
+    if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousPi === undefined) delete process.env['PI_CODING_AGENT_DIR']
+    else process.env['PI_CODING_AGENT_DIR'] = previousPi
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a sign-in replaces the account\'s vault entry, and keeps the others', async () => {
+  // The vault entry is a COPY of the token pair. Leaving the previous
+  // generation in place means two copies of a single-use secret, and the
+  // upstream's reuse detection revokes the whole family when either is
+  // presented. Measured: a sign-in at 14:15 left the 11:22 entry behind
+  // and the fresh session died 96 seconds later.
+  //
+  // A DIFFERENT account keeps its own entry: it has its own session, and
+  // one account's sign-in is none of its business.
+  const dir = tempDir()
+  const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousPi = process.env['PI_CODING_AGENT_DIR']
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  try {
+    const sharedPath = join(dir, 'shared.cn.json')
+    const piDir = join(dir, 'pi')
+    mkdirSync(piDir, { recursive: true })
+    process.env['WORKBUDDY_SHARED_AUTH_FILE'] = sharedPath
+    process.env['PI_CODING_AGENT_DIR'] = piDir
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+
+    const { WorkBuddyCredentialStore } = await import('../src/store.ts')
+    const { saveVaultAccount } = await import('../src/auth.ts')
+    const store = new WorkBuddyCredentialStore('cn')
+
+    // Another account is already in the vault.
+    saveVaultAccount('cn', {
+      accessToken: 'at-other',
+      refreshToken: 'rt-other',
+      expiresAtMs: Date.now() + 86_400_000,
+      domain: 'www.codebuddy.cn',
+      uid: 'uid-other',
+      source: 'oauth',
+      owner: 'plugin',
+    })
+
+    store.acceptOAuthCredential({
+      accessToken: 'at-new',
+      refreshToken: 'rt-new',
+      expiresAtMs: Date.now() + 86_400_000,
+      domain: 'www.codebuddy.cn',
+      uid: 'uid-1',
+      source: 'oauth',
+    })
+
+    const vault = readVaultAccounts('cn')
+    const byUid = new Map([...vault.values()].map(c => [c.uid, c]))
+    // The signed-in account is in the vault...
+    assert.equal(byUid.get('uid-1')?.accessToken, 'at-new')
+    // ...and the other account is still there.
+    assert.equal(byUid.get('uid-other')?.accessToken, 'at-other')
+  } finally {
+    if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousPi === undefined) delete process.env['PI_CODING_AGENT_DIR']
+    else process.env['PI_CODING_AGENT_DIR'] = previousPi
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a stale vault copy does not outrank the shared file', async () => {
+  // The shared file is the account's ONE session. A vault entry holding
+  // an OLDER generation is a second copy of a dead one - and presenting
+  // its refresh token would get the live one revoked too.
+  const dir = tempDir()
+  const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousPi = process.env['PI_CODING_AGENT_DIR']
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  try {
+    const sharedPath = join(dir, 'shared.cn.json')
+    const piDir = join(dir, 'pi')
+    mkdirSync(piDir, { recursive: true })
+
+    const jwt = (iat: number, sub: string): string => {
+      const encode = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
+      return `${encode({ alg: 'RS256' })}.${encode({ iat, sub, sub_type: 'user', exp: iat + 86_400_000 })}.sig`
+    }
+    const now = Math.floor(Date.now() / 1000)
+    const OLD = jwt(now - 3600, 'uid-1')
+    const NEW = jwt(now - 60, 'uid-1')
+
+    // The shared file holds the NEW pair; the vault holds the OLD one -
+    // what a sign-in that only wrote the shared file leaves behind.
+    writeFileAtomic(sharedPath, serializeForFile({
+      accessToken: NEW,
+      refreshToken: 'rt-new',
+      expiresAtMs: (now - 60 + 86_400_000) * 1000,
+      domain: 'www.codebuddy.cn',
+      uid: 'uid-1',
+      source: 'oauth',
+      owner: 'plugin',
+    }))
+    writeFileAtomic(join(dir, 'plugin', 'workbuddy-vault', 'cn', 'stale.json'), serializeForFile({
+      accessToken: OLD,
+      refreshToken: 'rt-old',
+      expiresAtMs: (now - 3600 + 86_400_000) * 1000,
+      domain: 'www.codebuddy.cn',
+      uid: 'uid-1',
+      source: 'oauth',
+      owner: 'plugin',
+    }))
+
+    process.env['WORKBUDDY_SHARED_AUTH_FILE'] = sharedPath
+    process.env['PI_CODING_AGENT_DIR'] = piDir
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+
+    const { WorkBuddyCredentialStore } = await import('../src/store.ts')
+    const store = new WorkBuddyCredentialStore('cn')
+
+    // The NEW pair is served...
+    const resolved = await store.resolve()
+    assert.equal(resolved.accessToken, NEW)
+
+    // ...and the stale copy is not even a pool member, so a batch action
+    // (the automatic check-in) cannot use it.
+    const members = await store.poolMembers()
+    assert.equal(members.length, 1)
+    assert.equal(members[0]?.credential.accessToken, NEW)
+  } finally {
+    if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousPi === undefined) delete process.env['PI_CODING_AGENT_DIR']
+    else process.env['PI_CODING_AGENT_DIR'] = previousPi
     if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
     else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
     rmSync(dir, { recursive: true, force: true })

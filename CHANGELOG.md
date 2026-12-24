@@ -43,6 +43,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A second instance no longer kills the session.** The upstream's refresh
+  token is single-use AND the upstream does reuse detection: when any member
+  of a token family presents a rotated refresh token, the WHOLE family is
+  revoked. So two pi instances refreshing the same account killed each
+  other's session - measured: a session signed in at 14:15 died 96 seconds
+  later, with a second pi instance running (pi's extensions are global, so
+  every pi instance loads this plugin and touches the same account).
+  The store now checks the shared file BEFORE rotating: if it already
+  holds a newer pair, that pair is adopted instead of refreshing. The
+  same check runs under the file lock, because the lock may have been held
+  by an instance that rotated while this one waited.
+- **A sign-in replaces the account's vault entry.** The vault entry is a
+  COPY of the token pair, and leaving the previous generation in place
+  meant two copies of a single-use secret. A sign-in now writes the vault
+  entry as well as the shared file. Other accounts keep their own entries.
+- **A stale vault copy cannot serve, and is not even a pool member.** In
+  shared mode the shared file is the account's one session, so a vault
+  entry issued BEFORE it is a dead generation - presenting its refresh
+  token would get the live one revoked too. Such an entry no longer
+  outranks the shared file and no longer reaches a batch action (the
+  automatic check-in).
 - **A revoked session no longer reads as "still valid".** The upstream
   leaves `expiresAt` untouched when it revokes a session, so a revoked
   credential can claim another 28 days of validity while every request is

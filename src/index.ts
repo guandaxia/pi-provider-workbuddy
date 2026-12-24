@@ -333,6 +333,17 @@ export default async function (pi: ExtensionAPI) {
           // is what pi persists in auth.json.
           const store = storeFor(region)
           store.invalidate()
+          // The store may find that the credential is ALREADY fresh - the
+          // shared file may hold a pair another instance rotated while this
+          // one was not looking. In that case nothing is refreshed, and the
+          // fresh pair is returned as-is.
+          //
+          // This matters because a refresh is DESTRUCTIVE: the upstream's
+          // refresh token is single-use, and its reuse detection revokes
+          // the WHOLE token family when a rotated token is presented again.
+          // Two pi instances refreshing the same account would kill each
+          // other's session - measured: a session signed in at 14:15 died
+          // 96 seconds later, with a second pi instance running.
           const credential = await store.resolve()
           void signal
           return {
