@@ -576,12 +576,27 @@ export default async function (pi: ExtensionAPI) {
         : target === 'global' ? (['global'] as const)
         : REGIONS
       const { clearStoredCredentials } = await import('./auth-io.ts')
+      const { sharedAuthPath } = await import('./auth.ts')
+      const notes: string[] = []
       for (const region of regions) {
         clearStoredCredentials(region)
         stores.get(region)?.invalidate()
         catalogs.delete(region)
+        // A SHARED file IS the account's session - the plugin serves it
+        // after this command, so clearing only the local copies would
+        // leave the user signed in while the command says otherwise.
+        //
+        // The shared file is NOT deleted here: it is shared with another
+        // machine, and deleting it would log THAT machine out too. The
+        // command says so instead.
+        const shared = sharedAuthPath(region)
+        if (shared !== undefined) notes.push(`${PROVIDER_IDS[region]} 的共享文件仍在：${shared}`)
       }
-      await ctx.ui.notify(`已清除 ${regions.map(region => PROVIDER_IDS[region]).join(', ')} 的本地凭据（不影响桌面端登录）`, 'info')
+      const message = `已清除 ${regions.map(region => PROVIDER_IDS[region]).join(', ')} 的本地凭据（不影响桌面端登录）`
+      await ctx.ui.notify(
+        notes.length === 0 ? message : `${message}\n${notes.join('\n')}\n共享文件没有删除——它同时被另一台机器使用；要停用共享请在两台上分别运行 /workbuddy.share。`,
+        'info',
+      )
     },
   })
 
@@ -709,7 +724,17 @@ export default async function (pi: ExtensionAPI) {
 
       const describe = async (): Promise<string> => {
         const lines: string[] = []
+        const known = new Set(members.map(member => member.id))
+        const usableMembers = state.memberIds.filter(id => known.has(id))
         lines.push(`${PROVIDER_NAMES[region]} 账号池：${state.enabled ? '已开启（由账号池为每次请求挑号）' : '已关闭（你选的账号服务每一次请求）'}`)
+        if (state.enabled && usableMembers.length === 0 && members.length > 0) {
+          // The pool is ON but holds nothing that matches a known account -
+          // a stale id left by an older version, most likely. The request
+          // path falls back to the signed-in account, so it works; but
+          // saying "the pool picks the account" would be a lie.
+          lines.push('  ⚠ 池里没有有效成员（可能是旧版本留下的失效 id），实际由已登录的账号服务。')
+          lines.push('  运行 /workbuddy.pool on 可修复。')
+        }
         if (members.length === 0) {
           lines.push('  本区没有可用账号，请先运行 /login ' + PROVIDER_IDS[region])
           return lines.join('\n')
@@ -744,10 +769,18 @@ export default async function (pi: ExtensionAPI) {
       }
 
       if (action === 'on' || action === 'off') {
-        if (action === 'on' && state.memberIds.length === 0 && members.length > 0) {
-          // Enabling with nobody checked in would silently serve nothing.
-          // Put every known account in the pool, which is what the user
-          // asked for by turning it on.
+        // Enabling with nobody checked in would silently serve nothing.
+        // Put every known account in the pool, which is what the user
+        // asked for by turning it on.
+        //
+        // The condition is "no member id matches a KNOWN account", not
+        // "the list is empty": a stale id left by an older version (this
+        // machine had `memberIds: ["x"]`) is just as empty as no ids at
+        // all, and enabling the pool with it would leave the pool serving
+        // nothing while saying it is on.
+        const known = new Set(members.map(member => member.id))
+        const usable = state.memberIds.filter(id => known.has(id))
+        if (action === 'on' && members.length > 0 && usable.length === 0) {
           writePoolState(region, { ...state, enabled: true, memberIds: members.map(member => member.id) })
         } else {
           writePoolState(region, { ...state, enabled: action === 'on' })
