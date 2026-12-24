@@ -45,7 +45,7 @@
  * There is no resident daemon and nothing keeps running after pi exits.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { pluginDataDir } from './auth.ts'
@@ -281,6 +281,24 @@ export function autoCheckinStatePath(): string {
 }
 
 /**
+ * The lock that serializes the check-in across processes.
+ *
+ * pi's extensions are GLOBAL: every pi instance on the machine loads this
+ * plugin, so every instance runs its own check-in timer over the SAME
+ * accounts. Without a lock they would all claim at once - and although
+ * the upstream's check-in is idempotent, the duplicate requests are
+ * noise, and the second instance's write to the shared state file would
+ * overwrite the first instance's record of what happened.
+ *
+ * The lock is a separate file, not the state file: the state file is
+ * rewritten atomically on every attempt, and a lock that lives in it
+ * could not outlive the rewrite.
+ */
+export function autoCheckinLockPath(): string {
+  return join(pluginDataDir(), 'auto-checkin.lock')
+}
+
+/**
  * Read the persisted state.
  *
  * A file that does not parse yields `undefined` rather than throwing: the
@@ -308,7 +326,12 @@ export function readAutoCheckinState(): AutoCheckinState | undefined {
   }
 }
 
-/** Persist the state (atomic write-then-rename). */
+/**
+ * Persist the state (atomic write-then-rename).
+ *
+ * The write goes through the atomic rename, so a reader either sees the
+ * whole previous state or the whole new one - never a half-written file.
+ */
 export function writeAutoCheckinState(state: AutoCheckinState): void {
   const path = autoCheckinStatePath()
   try {
@@ -316,11 +339,16 @@ export function writeAutoCheckinState(state: AutoCheckinState): void {
   } catch {
     return
   }
-  const tmp = `${path}.tmp`
+  const tmp = `${path}.tmp.${process.pid}`
   try {
     writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8')
     renameSync(tmp, path)
   } catch {
     // A read-only data dir only costs the next day's bookkeeping.
+    try {
+      unlinkSync(tmp)
+    } catch {
+      // Best effort.
+    }
   }
 }

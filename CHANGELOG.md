@@ -43,6 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The automatic check-in is safe with several pi instances running.**
+  pi's extensions are GLOBAL, so every pi instance on the machine runs its
+  own check-in timer over the SAME accounts. Without coordination they all
+  claim at once - the upstream's check-in is idempotent, so the credit is
+  not double-spent, but the duplicate requests are noise, and the second
+  instance's write to the shared state file would erase the first
+  instance's record of what happened. The whole tick now runs under a
+  lock, and the state is re-read INSIDE it, so an instance that waited
+  for another one sees the finished work instead of repeating it.
 - **The rotation is locked even without a shared file.** pi's extensions are
   GLOBAL: every pi instance on the machine loads this plugin and touches
   the same account, whatever directory it was started in. Without a shared

@@ -39,6 +39,7 @@
 
 import {
   AUTO_CHECKIN_IDLE_MS,
+  autoCheckinLockPath,
   autoCheckinRegions,
   emptyAutoCheckinState,
   foldAttempt,
@@ -54,6 +55,7 @@ import {
 } from './auto-checkin.ts'
 import { runDailyCheckin, saveCheckinRecord, beijingDay } from './checkin.ts'
 import { workbuddyAccountId } from './auth.ts'
+import { withFileLock } from './credential-file.ts'
 import { readPoolState, writePoolState, effectiveMembers, type PoolMember } from './pool.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
 
@@ -114,86 +116,112 @@ async function autoCheckinTick(region: WorkBuddyRegion, deps: AutoCheckinDeps): 
     if (!autoCheckinEnabled(region)) return
     const nowMs = Date.now()
     const today = localDayKey(nowMs)
-    const stored = runner.state ?? readAutoCheckinState()
-    // A new campaign day resets everything. `day` is the only field that
-    // decides this, so a clock change simply starts a fresh day rather than
-    // trusting a stale `doneAccountIds`.
-    const state = stored === undefined || stored.day !== today
-      ? emptyAutoCheckinState(today)
-      : stored
-    runner.state = state
 
-    const members = effectiveMembers(await deps.members(), readPoolState(region))
-    const targets = pendingTargets(
-      members.map(member => ({ accountId: member.id, member })),
-      state,
-    )
-    if (!isDue(state, targets.length, nowMs)) {
-      // Nothing owed right now. Re-arm and do NO I/O - this is the branch
-      // that makes an idle day cost nothing.
+    // THE WHOLE TICK RUNS UNDER A LOCK.
+    //
+    // pi's extensions are GLOBAL, so every pi instance on the machine runs
+    // its own timer over the SAME accounts. Without a lock they would all
+    // claim at once, and each would overwrite the shared state file's
+    // record of what happened - so the second instance's write would erase
+    // the first instance's progress.
+    //
+    // The state is re-read INSIDE the lock, because the holder may have
+    // done the work while this instance was waiting for it. That is what
+    // makes the second instance a no-op instead of a duplicate.
+    let folded: AutoCheckinState | undefined
+    let claimed = 0
+    let already = 0
+    try {
+      await withFileLock(autoCheckinLockPath(), async () => {
+        const stored = readAutoCheckinState()
+        // A new campaign day resets everything. `day` is the only field that
+        // decides this, so a clock change simply starts a fresh day rather than
+        // trusting a stale `doneAccountIds`.
+        const state = stored === undefined || stored.day !== today
+          ? emptyAutoCheckinState(today)
+          : stored
+        runner.state = state
+
+        const members = effectiveMembers(await deps.members(), readPoolState(region))
+        const targets = pendingTargets(
+          members.map(member => ({ accountId: member.id, member })),
+          state,
+        )
+        if (!isDue(state, targets.length, nowMs)) {
+          // Nothing owed right now. Do NO I/O - this is the branch that
+          // makes an idle day cost nothing.
+          folded = state
+          return
+        }
+
+        const rows: AutoCheckinAttemptRow[] = []
+        for (const target of targets) {
+          const credential = target.member.credential
+          try {
+            const result = await runDailyCheckin(credential)
+            if (result.outcome === 'failed') {
+              rows.push({ accountId: target.accountId, status: 'failed', message: result.message })
+              continue
+            }
+            // Only a real answer for the day is recorded; a failure records
+            // nothing, so the status line never claims a day that did not
+            // happen.
+            saveCheckinRecord(region, credential, {
+              day: beijingDay(nowMs),
+              at: nowMs,
+              outcome: result.outcome,
+              ...(result.credit === undefined ? {} : { credit: result.credit }),
+              ...(result.streakDays === undefined ? {} : { streakDays: result.streakDays }),
+              ...(result.message === '' ? {} : { message: result.message }),
+            })
+            rows.push({
+              accountId: target.accountId,
+              status: result.outcome === 'claimed' ? 'claimed' : 'already',
+              message: result.message,
+            })
+          } catch (error) {
+            // One account's failure marks only that row; the batch continues.
+            rows.push({
+              accountId: target.accountId,
+              status: 'failed',
+              message: error instanceof Error ? error.message : String(error),
+            })
+          }
+        }
+
+        // `scopeSize` is the count this attempt was measured against: the
+        // pending targets PLUS whatever the day already settled, which is
+        // the honest denominator for "N of M" even after a membership
+        // edit.
+        folded = foldAttempt(state, rows, nowMs, targets.length + state.doneAccountIds.length)
+        runner.state = folded
+        writeAutoCheckinState(folded)
+
+        claimed = rows.filter(row => row.status === 'claimed').length
+        already = rows.filter(row => row.status === 'already').length
+      })
+    } catch (error) {
+      // The lock could not be taken (another instance holds it), or the
+      // batch threw. Neither is fatal: the next tick tries again.
+      deps.log(`workbuddy 自动签到未执行（其他实例可能正在签到）：${error instanceof Error ? error.message : String(error)}`)
       scheduleAutoCheckin(region, AUTO_CHECKIN_IDLE_MS, deps)
       return
     }
 
-    const rows: AutoCheckinAttemptRow[] = []
-    for (const target of targets) {
-      const credential = target.member.credential
-      try {
-        const result = await runDailyCheckin(credential)
-        if (result.outcome === 'failed') {
-          rows.push({ accountId: target.accountId, status: 'failed', message: result.message })
-          continue
-        }
-        // Only a real answer for the day is recorded; a failure records
-        // nothing, so the status line never claims a day that did not happen.
-        saveCheckinRecord(region, credential, {
-          day: beijingDay(nowMs),
-          at: nowMs,
-          outcome: result.outcome,
-          ...(result.credit === undefined ? {} : { credit: result.credit }),
-          ...(result.streakDays === undefined ? {} : { streakDays: result.streakDays }),
-          ...(result.message === '' ? {} : { message: result.message }),
-        })
-        rows.push({
-          accountId: target.accountId,
-          status: result.outcome === 'claimed' ? 'claimed' : 'already',
-          message: result.message,
-        })
-      } catch (error) {
-        // One account's failure marks only that row; the batch continues.
-        rows.push({
-          accountId: target.accountId,
-          status: 'failed',
-          message: error instanceof Error ? error.message : String(error),
-        })
-      }
-    }
-
-    // `scopeSize` is the count this attempt was measured against: the
-    // pending targets PLUS whatever the day already settled, which is the
-    // honest denominator for "N of M" even after a membership edit.
-    const folded = foldAttempt(state, rows, nowMs, targets.length + state.doneAccountIds.length)
-    runner.state = folded
-    writeAutoCheckinState(folded)
-
-    const claimed = rows.filter(row => row.status === 'claimed').length
-    const already = rows.filter(row => row.status === 'already').length
     if (claimed > 0 || already > 0) {
       deps.log(`workbuddy 自动签到：${claimed} 个已领取，${already} 个此前已签`)
     }
 
+    // The pending count is recomputed from the state the lock left
+    // behind, so an instance that waited for another one sees the finished
+    // work instead of repeating it.
+    const settled = folded ?? { day: today, doneAccountIds: [], scopeSize: 0, failures: 0 }
     const pending = pendingTargets(
       effectiveMembers(await deps.members(), readPoolState(region))
         .map(member => ({ accountId: member.id, member })),
-      folded,
+      settled,
     ).length
-    scheduleAutoCheckin(region, nextDelayMs(folded, pending) ?? AUTO_CHECKIN_IDLE_MS, deps)
-  } catch (error: unknown) {
-    // A throw here is OUR fault (a store read, a pool enumeration), not the
-    // upstream's. Log it and re-arm on the slow clock so one bad tick
-    // cannot stop the feature for the rest of the day.
-    deps.log(`workbuddy 自动签到 tick 失败：${error instanceof Error ? error.message : String(error)}`)
-    scheduleAutoCheckin(region, AUTO_CHECKIN_IDLE_MS, deps)
+    scheduleAutoCheckin(region, nextDelayMs(settled, pending) ?? AUTO_CHECKIN_IDLE_MS, deps)
   } finally {
     runner.running = false
   }
