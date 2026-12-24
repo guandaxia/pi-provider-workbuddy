@@ -31,8 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request. The loser of a rotation race re-reads the file and adopts the
   winner's pair rather than reporting the credential as dead.
 - **`/workbuddy.share <路径>`.** Writes the plugin's own session into a
-  shared file. The desktop app's login is not shareable: its refresh token
-  belongs to the desktop app, and rotating it here would log the app out.
+  shared file, and REMEMBERS the path (in
+  `~/.pi/agent/workbuddy/shared-auth.json`), so the environment variable
+  is a convenience rather than a requirement. On a machine that has no
+  session of its own it only remembers the path - the file arrives through
+  the sync and is picked up from then on. The shared mode engages only
+  once the file actually exists: a remembered path whose file has not
+  arrived yet must not cut a working local session off.
+  The desktop app's login is not shareable: its refresh token belongs to
+  the desktop app, and rotating it here would log the app out.
 
 ### Fixed
 

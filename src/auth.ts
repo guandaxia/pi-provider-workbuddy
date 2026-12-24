@@ -297,10 +297,51 @@ export function pluginDataDir(): string {
   return join(piDir, 'workbuddy')
 }
 
-function ownAuthPath(region: WorkBuddyRegion): string {
-  const override = nonEmpty(process.env[WORKBUDDY_PLUGIN_AUTH_ENV])
-  if (override !== undefined) return override
-  return join(pluginDataDir(), `auth.${region}.json`)
+/**
+ * Where the shared-file setting is remembered.
+ *
+ * The path has to survive a restart, and it has to be per-machine (each
+ * machine's sync folder sits at a different path), so it lives beside the
+ * plugin's other state instead of in the environment. The environment
+ * variable still wins over it, for the case where the path is genuinely
+ * different per shell.
+ */
+export function sharedAuthConfigPath(): string {
+  return join(pluginDataDir(), 'shared-auth.json')
+}
+
+/** The remembered shared paths, one per region. */
+export function readSharedAuthConfig(): Partial<Record<WorkBuddyRegion, string>> {
+  const path = sharedAuthConfigPath()
+  if (!existsSync(path)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+    const out: Partial<Record<WorkBuddyRegion, string>> = {}
+    for (const region of ['cn', 'global'] as const) {
+      const value = nonEmpty(parsed[region])
+      if (value !== undefined) out[region] = value
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+/** Remember (or forget) the shared path for one region. */
+export function writeSharedAuthConfig(region: WorkBuddyRegion, path: string | undefined): void {
+  const config = readSharedAuthConfig()
+  if (path === undefined) {
+    delete config[region]
+  } else {
+    config[region] = path
+  }
+  const filePath = sharedAuthConfigPath()
+  try {
+    mkdirSync(join(filePath, '..'), { recursive: true })
+  } catch {
+    // Reported by the write below.
+  }
+  writeFileSync(filePath, JSON.stringify(config, null, 2), 'utf8')
 }
 
 /**
@@ -316,19 +357,52 @@ function ownAuthPath(region: WorkBuddyRegion): string {
  * place. A refresh takes the file's lock, rotates the pair, and writes it
  * back, so the other machine reads the new pair on its next request.
  *
- * The path comes from `WORKBUDDY_SHARED_AUTH_FILE` (a file in a synced
- * folder - a cloud drive, a shared volume) or `WORKBUDDY_PLUGIN_AUTH_FILE`
- * when that is set.
+ * There is NO universal default path, and that is not an oversight: a
+ * shared path is by definition machine-specific (the sync folder sits
+ * somewhere different on each machine). What the plugin offers instead is
+ * a remembered setting - `/workbuddy.share <path>` records it - so the
+ * environment variable is a convenience, not a requirement.
+ *
+ * Resolution order: the environment variable, then the remembered
+ * setting, then nothing (no shared file).
  */
 export function sharedAuthPath(
   region: WorkBuddyRegion,
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-  const shared = nonEmpty(env[WORKBUDDY_SHARED_AUTH_ENV])
+  const fromEnv = nonEmpty(env[WORKBUDDY_SHARED_AUTH_ENV])
+  if (fromEnv !== undefined) return fromEnv
+  return readSharedAuthConfig()[region]
+}
+
+/**
+ * Whether the shared file is actually in play.
+ *
+ * The setting may be remembered on a machine that has not yet received the
+ * file (the other machine has not uploaded it yet). Until the file exists,
+ * the shared mode must NOT take over: the desktop app's session and the
+ * vault are still perfectly good, and suppressing them would log the user
+ * out of a working setup.
+ */
+export function sharedAuthActive(region: WorkBuddyRegion): boolean {
+  const path = sharedAuthPath(region)
+  if (path === undefined) return false
+  return existsSync(path)
+}
+
+/**
+ * Where the plugin's own copy of the session lives.
+ *
+ * When a shared file is configured, THAT file is the session - one file,
+ * one job. Otherwise it is the plugin's own directory, or the portable
+ * override.
+ */
+function ownAuthPath(region: WorkBuddyRegion): string {
+  const shared = sharedAuthPath(region)
   if (shared !== undefined) return shared
-  const portable = nonEmpty(env[WORKBUDDY_PLUGIN_AUTH_ENV])
-  if (portable !== undefined) return portable
-  return undefined
+  const override = nonEmpty(process.env[WORKBUDDY_PLUGIN_AUTH_ENV])
+  if (override !== undefined) return override
+  return join(pluginDataDir(), `auth.${region}.json`)
 }
 
 /** Whether the credential file is shared with another machine. */

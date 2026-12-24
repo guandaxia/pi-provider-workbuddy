@@ -441,8 +441,10 @@ export default async function (pi: ExtensionAPI) {
         }
         // A shared file means the session is deliberately shared with another
         // machine; saying so keeps "the token changed" from being a mystery.
-        if (status.shared) {
-          lines.push(`  共享会话：${status.shared}`)
+        if (status.shared !== undefined) {
+          lines.push(status.sharedActive === true
+            ? `  共享会话：${status.shared}`
+            : `  共享会话：${status.shared}（文件还没到，本机暂时用别的会话）`)
         }
         if (status.expiresAtMs !== undefined && status.expiresAtMs > 0) {
           const minutes = Math.round((status.expiresAtMs - Date.now()) / 60000)
@@ -606,17 +608,19 @@ export default async function (pi: ExtensionAPI) {
     },
   })
 
+
   pi.registerCommand('workbuddy.share', {
-    description: '把本区的凭据写进共享文件（两台机器共用一份会话）：/workbuddy.share <路径> [cn|global]',
+    description: '两台机器共用一份会话：/workbuddy.share <共享文件路径> [cn|global]',
     handler: async (args, ctx) => {
       const parts = args.trim().split(/\s+/).filter(part => part !== '')
       if (parts.length === 0) {
-        await ctx.ui.notify(
-          '用法：/workbuddy.share <共享文件路径> [cn|global]\n'
-          + '这个文件要放在两台机器都能读写的地方（同步盘 / 共享盘）。\n'
-          + '之后在两台机器上都设置 WORKBUDDY_SHARED_AUTH_FILE=<同一个路径>。',
-          'warning',
-        )
+        const { readSharedAuthConfig } = await import('./auth.ts')
+        const remembered = readSharedAuthConfig()
+        const lines: string[] = ['用法：/workbuddy.share <共享文件路径> [cn|global]']
+        lines.push('这个文件要放在两台机器都能读写的地方（同步盘 / 共享盘）。')
+        if (remembered['cn'] !== undefined) lines.push(`当前记住的路径：cn = ${remembered['cn']}`)
+        if (remembered['global'] !== undefined) lines.push(`当前记住的路径：global = ${remembered['global']}`)
+        await ctx.ui.notify(lines.join('\n'), 'warning')
         return
       }
       const path = parts[0]!
@@ -625,22 +629,31 @@ export default async function (pi: ExtensionAPI) {
       const members = await store.poolMembers()
       const credential = members.find(member => member.credential.owner === 'plugin')?.credential
         ?? members.find(member => member.credential.source !== 'desktop')?.credential
-      if (credential === undefined) {
-        await ctx.ui.notify(
-          `${PROVIDER_NAMES[region]}：没有可共享的凭据。\n`
-          + '先运行 /login ' + PROVIDER_IDS[region] + ' 拿一份插件自己的会话（桌面端的登录态不能共享——'
-          + '它的 refresh token 属于桌面 App，刷新会作废桌面端的会话）。',
-          'warning',
-        )
-        return
-      }
+
       try {
-        const { serializeForFile } = await import('./auth.ts')
+        const { serializeForFile, writeSharedAuthConfig } = await import('./auth.ts')
         const { writeFileAtomic } = await import('./credential-file.ts')
+        // Remember the path FIRST, and unconditionally: on the second
+        // machine there is no session of its own to write, but the path has
+        // to be remembered so the file (once the sync delivers it) is
+        // picked up. The environment variable is then not required on
+        // either machine.
+        writeSharedAuthConfig(region, path)
+        if (credential === undefined) {
+          await ctx.ui.notify(
+            `已记住共享文件路径：${path}\n`
+            + '这台机器上还没有自己的会话，所以没有写入内容。\n'
+            + '等同步盘把这个文件送过来（另一台机器上运行 /workbuddy.share <同一个文件>），之后这里就会用它。\n'
+            + '在这之前，本机照常用桌面端或 /login 的会话。',
+            'info',
+          )
+          return
+        }
         writeFileAtomic(path, serializeForFile(credential))
         await ctx.ui.notify(
           `已写入共享文件：${path}\n`
-          + '另一台机器上设置 WORKBUDDY_SHARED_AUTH_FILE=' + path + ' 即可读同一份会话。\n'
+          + '已记住这个路径（重启后仍然有效），不需要再设 WORKBUDDY_SHARED_AUTH_FILE。\n'
+          + '另一台机器上运行 /workbuddy.share <同一个文件在它那边的路径> 即可。\n'
           + '注意：共享的是「一份会话」。谁先刷新 token，文件里的那一对就换新，两台都会读到新的。',
           'info',
         )

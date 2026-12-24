@@ -196,16 +196,25 @@ git config --global https.proxy http://127.0.0.1:7890
 
 第二种是唯一真正可行的两台同账号方案。做法：
 
-```bash
-# 两台机器上设同一个路径（同步盘 / 共享盘里的文件）
-export WORKBUDDY_SHARED_AUTH_FILE=~/Dropbox/wb-auth.cn.json
+```text
+# 在有账号的那台上：
+/workbuddy.share ~/Dropbox/wb-auth.cn.json cn
 ```
 
 ```text
-/workbuddy.share ~/Dropbox/wb-auth.cn.json cn   # 在有账号的那台上把会话写进共享文件
+# 在另一台上（路径是它自己那边的，同一个同步盘文件）：
+/workbuddy.share ~/Dropbox/wb-auth.cn.json cn
 ```
 
-两台都设好这个变量后，插件读同一份会话。刷新时它会：拿文件的锁 → 调刷新接口 → 把新的 token 对写回文件 → 另一台下次请求读到新的。
+**这个命令会把路径记住**（存在 `~/.pi/agent/workbuddy/shared-auth.json`），重启后仍然有效，**不需要设环境变量**。
+
+如果你更想用环境变量（比如路径每个 shell 不一样），它仍然可用，优先级高于记住的设置：
+
+```bash
+export WORKBUDDY_SHARED_AUTH_FILE=~/Dropbox/wb-auth.cn.json
+```
+
+> **共享文件还没同步到时，插件不会启用共享模式**——它会继续用桌面端或 `/login` 的会话。因为「路径记住了」但「文件还没到」的情况下，硬切到共享模式会让你从一个能用的状态掉进一个不能用的状态。
 
 > **别用桌面端那个文件做共享文件。** 它的 refresh token 属于桌面 App，插件拿它刷新会把桌面 App 踢下线（`12153 invalid_grant`）。共享文件里放的应该是**插件自己 `/login` 拿到的那一份**。
 
@@ -240,15 +249,12 @@ WORKBUDDY_IGNORE_DESKTOP=1
 
 用共享文件。详见上面「同一个账号能在两台机器上同时用吗」。要点：
 
-```bash
-# 两台机器都设（路径要指向同一个同步盘/共享盘里的文件）
-export WORKBUDDY_SHARED_AUTH_FILE=~/Dropbox/wb-auth.cn.json
-```
-
 ```text
-# 在其中一台上有账号的机器上：
+# 两台机器上各跑一次（路径是各自那边的同一个同步盘文件）
 /workbuddy.share ~/Dropbox/wb-auth.cn.json cn
 ```
+
+路径会被记住，不需要设环境变量（`WORKBUDDY_SHARED_AUTH_FILE` 仍然可用，优先级更高）。
 
 共享文件里必须是**插件自己 `/login` 拿到的那一份**会话，不能是桌面端那个文件——桌面端的 refresh token 属于桌面 App，插件刷新它会把它踢下线。
 

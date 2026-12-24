@@ -23,7 +23,9 @@ import {
   parseWorkBuddyAuth,
   readSharedCredential,
   serializeForFile,
+  sharedAuthActive,
   sharedAuthPath,
+  writeSharedAuthConfig,
   type WorkBuddyCredential,
 } from '../src/auth.ts'
 
@@ -169,6 +171,35 @@ test('in shared mode the desktop file does not compete', async () => {
     const status = await store.status()
     assert.equal(status.signedIn, true)
     assert.equal(status.shared, sharedPath)
+    assert.equal(status.sharedActive, true)
+  } finally {
+    if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a configured shared file that has not arrived is reported, not hidden', async () => {
+  // "You pointed at a shared file that is not here yet" is exactly what the
+  // user needs to know; reporting nothing would look like the setting had
+  // been forgotten. And the shared mode must NOT engage yet - the local
+  // session still works, and cutting it off would be a downgrade.
+  const dir = tempDir()
+  const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  try {
+    const sharedPath = join(dir, 'not-here-yet.json')
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+    delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    writeSharedAuthConfig('cn', sharedPath)
+
+    const { WorkBuddyCredentialStore } = await import('../src/store.ts')
+    const store = new WorkBuddyCredentialStore('cn')
+    const status = await store.status()
+    assert.equal(status.shared, sharedPath)
+    assert.equal(status.sharedActive, false)
   } finally {
     if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
     else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
@@ -179,25 +210,47 @@ test('in shared mode the desktop file does not compete', async () => {
 })
 
 test('the shared path comes from the environment', () => {
-  // The shared file wins over the portable one: it is the file two
-  // machines agree on, and the portable one is a per-machine fallback.
+  // The environment variable wins over the remembered setting: it is the
+  // escape hatch for a path that genuinely differs per shell.
   assert.equal(
     sharedAuthPath('cn', { WORKBUDDY_SHARED_AUTH_FILE: '/tmp/shared.json' } as NodeJS.ProcessEnv),
     '/tmp/shared.json',
   )
-  assert.equal(
-    sharedAuthPath('cn', { WORKBUDDY_PLUGIN_AUTH_FILE: '/tmp/portable.json' } as NodeJS.ProcessEnv),
-    '/tmp/portable.json',
-  )
-  assert.equal(
-    sharedAuthPath('cn', {
-      WORKBUDDY_SHARED_AUTH_FILE: '/tmp/shared.json',
-      WORKBUDDY_PLUGIN_AUTH_FILE: '/tmp/portable.json',
-    } as NodeJS.ProcessEnv),
-    '/tmp/shared.json',
-  )
-  // Neither set: no shared file, so the plugin uses its own directory.
-  assert.equal(sharedAuthPath('cn', {} as NodeJS.ProcessEnv), undefined)
   // A blank value is not a path.
   assert.equal(sharedAuthPath('cn', { WORKBUDDY_SHARED_AUTH_FILE: '  ' } as NodeJS.ProcessEnv), undefined)
+})
+
+test('the shared path is remembered, so the env var is optional', () => {
+  const dir = tempDir()
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  const previousEnv = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  try {
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+    delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+
+    // Nothing remembered yet.
+    assert.equal(sharedAuthPath('cn'), undefined)
+    assert.equal(sharedAuthActive('cn'), false)
+
+    writeSharedAuthConfig('cn', join(dir, 'shared.cn.json'))
+    // Remembered - no environment variable needed.
+    assert.equal(sharedAuthPath('cn'), join(dir, 'shared.cn.json'))
+    // But the file does not exist yet, so the shared mode is NOT in play:
+    // the other machine has not uploaded it. Until then the plugin keeps
+    // using the desktop session / the vault, which still work.
+    assert.equal(sharedAuthActive('cn'), false)
+
+    writeFileAtomic(join(dir, 'shared.cn.json'), serializeForFile(sample))
+    assert.equal(sharedAuthActive('cn'), true)
+
+    // The environment variable still overrides the remembered path.
+    process.env['WORKBUDDY_SHARED_AUTH_FILE'] = join(dir, 'other.json')
+    assert.equal(sharedAuthPath('cn'), join(dir, 'other.json'))
+  } finally {
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    if (previousEnv === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousEnv
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

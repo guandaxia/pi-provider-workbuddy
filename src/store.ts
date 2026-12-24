@@ -23,6 +23,7 @@ import {
   saveOwnCredential,
   saveVaultAccount,
   serializeForFile,
+  sharedAuthActive,
   sharedAuthPath,
   workbuddyAccountId,
   type ReadCredentialResult,
@@ -52,6 +53,13 @@ export interface WorkBuddyAuthStatus {
   owner?: WorkBuddyCredentialOwner
   /** The shared credential file, when one is configured. */
   shared?: string
+  /**
+   * Whether the shared file is actually in play - it exists and holds the
+   * session. A configured path whose file has not arrived yet is reported
+   * without this flag, so the user can tell "not shared yet" from
+   * "shared and working".
+   */
+  sharedActive?: boolean
   /** Skipped candidate paths with reasons (diagnostics, no secrets). */
   candidates: ReadCredentialResult['candidates']
 }
@@ -143,7 +151,7 @@ export class WorkBuddyCredentialStore {
    * re-read is what this method does before giving up.
    */
   private async refreshShared(credential: WorkBuddyCredential): Promise<WorkBuddyCredential> {
-    const sharedPath = sharedAuthPath(this.region)
+    const sharedPath = sharedAuthActive(this.region) ? sharedAuthPath(this.region) : undefined
     const rotate = async (): Promise<WorkBuddyCredential> => {
       try {
         const refreshed = await this.refresh(credential)
@@ -199,6 +207,7 @@ export class WorkBuddyCredentialStore {
 
   /** The shared credential file's content, when one is configured. */
   private readSharedSource(): WorkBuddyCredential | undefined {
+    if (!sharedAuthActive(this.region)) return undefined
     const path = sharedAuthPath(this.region)
     if (path === undefined) return undefined
     return readSharedCredential(path)
@@ -211,6 +220,10 @@ export class WorkBuddyCredentialStore {
     const shared = this.readSharedSource()
     const vault = readVaultAccounts(this.region)
     const best = this.pickBest(own, desktop, vault, shared)
+    // The CONFIGURED path is reported whether or not the file has arrived:
+    // "you pointed at a shared file that is not here yet" is exactly what
+    // the user needs to know, and reporting nothing would look like the
+    // setting had been forgotten.
     const sharedPath = sharedAuthPath(this.region)
     return {
       region: this.region,
@@ -221,7 +234,10 @@ export class WorkBuddyCredentialStore {
         source: best.source,
         owner: this.ownerOf(best),
       },
-      ...sharedPath === undefined ? {} : { shared: sharedPath },
+      ...sharedPath === undefined ? {} : {
+        shared: sharedPath,
+        sharedActive: sharedAuthActive(this.region),
+      },
       candidates: desktop.candidates,
     }
   }
@@ -279,7 +295,7 @@ export class WorkBuddyCredentialStore {
     // land there: the other machine reads that file, and a session that
     // exists only in this machine's vault would be the second, competing
     // session the shared file exists to avoid.
-    const sharedPath = sharedAuthPath(this.region)
+    const sharedPath = sharedAuthActive(this.region) ? sharedAuthPath(this.region) : undefined
     if (sharedPath !== undefined) {
       writeFileAtomic(sharedPath, serializeForFile(owned))
     } else {
@@ -309,7 +325,7 @@ export class WorkBuddyCredentialStore {
     // same account - exactly the thing sharing exists to avoid - and the
     // two would evict each other on every sign-in. So in shared mode the
     // desktop file is not consulted at all.
-    if (sharedAuthPath(this.region) !== undefined) {
+    if (sharedAuthActive(this.region)) {
       return { candidates: [] }
     }
     let openField: ((value: unknown) => string | undefined) | undefined
