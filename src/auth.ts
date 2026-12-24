@@ -256,21 +256,44 @@ export function parseWorkBuddyAuth(
  * gain nothing here - it would still be refused at the gateway.
  */
 export function uidFromAccessToken(accessToken: string): string | undefined {
+  const sub = accessTokenClaim(accessToken, 'sub')
+  if (sub === undefined) return undefined
+  // A `sub_type` of anything but "user" is not a user id (an enterprise or
+  // a service account would carry something else).
+  const type = accessTokenClaim(accessToken, 'sub_type')
+  if (type !== undefined && type !== 'user') return undefined
+  return sub
+}
+
+/**
+ * When a token was issued, in epoch ms; 0 when it cannot be read.
+ *
+ * This is the only honest way to order two sessions of the same account.
+ * The FILE's mtime cannot: a file can be rewritten with the same pair, and
+ * a copy can be touched without changing its content.
+ */
+export function issuedAtMs(accessToken: string): number {
+  const raw = accessTokenClaim(accessToken, 'iat')
+  if (raw === undefined) return 0
+  const seconds = Number(raw)
+  if (!Number.isFinite(seconds) || seconds <= 0) return 0
+  return seconds * 1000
+}
+
+/** One claim from a JWT payload, read but never verified. */
+function accessTokenClaim(accessToken: string, claim: string): string | undefined {
   const parts = accessToken.split('.')
   if (parts.length < 2) return undefined
   try {
     const padded = parts[1]!.replace(/-/g, '+').replace(/_/g, '/')
     const json = Buffer.from(padded, 'base64').toString('utf8')
     const parsed = JSON.parse(json) as Record<string, unknown>
-    const sub = parsed['sub']
-    if (typeof sub !== 'string' || sub === '') return undefined
-    // A `sub_type` of anything but "user" is not a user id (an enterprise
-    // or a service account would carry something else).
-    const type = parsed['sub_type']
-    if (typeof type === 'string' && type !== '' && type !== 'user') return undefined
-    return sub
+    const value = parsed[claim]
+    if (typeof value !== 'string' && typeof value !== 'number') return undefined
+    const text = String(value)
+    return text === '' ? undefined : text
   } catch {
-    // Not a JWT, or not base64, or not JSON. No uid from the token.
+    // Not a JWT, or not base64, or not JSON.
     return undefined
   }
 }
@@ -468,6 +491,19 @@ function ownAuthPath(region: WorkBuddyRegion): string {
   const override = nonEmpty(process.env[WORKBUDDY_PLUGIN_AUTH_ENV])
   if (override !== undefined) return override
   return join(pluginDataDir(), `auth.${region}.json`)
+}
+
+/**
+ * pi's own credential store.
+ *
+ * pi persists each provider's credential in `<agent dir>/auth.json` under
+ * the provider's id. `pi login` writes that file and nothing else, so a
+ * credential signed in outside the plugin ends up there - and the plugin
+ * has to look there too, or it keeps serving a stale shared file.
+ */
+export function piAuthPath(): string {
+  const piDir = nonEmpty(process.env['PI_CODING_AGENT_DIR']) ?? join(homedir(), '.pi', 'agent')
+  return join(piDir, 'auth.json')
 }
 
 /** Whether the credential file is shared with another machine. */

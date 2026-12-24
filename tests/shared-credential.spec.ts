@@ -13,7 +13,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -154,11 +154,15 @@ test('in shared mode the desktop file does not compete', async () => {
   // other on every sign-in.
   const dir = tempDir()
   const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousPi = process.env['PI_CODING_AGENT_DIR']
   const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
   try {
     const sharedPath = join(dir, 'shared.cn.json')
     writeFileAtomic(sharedPath, serializeForFile(sample))
     process.env['WORKBUDDY_SHARED_AUTH_FILE'] = sharedPath
+    // pi's own store must be isolated too: it holds a credential for this
+    // provider on a real machine, and the reconciliation would adopt it.
+    process.env['PI_CODING_AGENT_DIR'] = join(dir, 'pi')
     process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
 
     const { WorkBuddyCredentialStore } = await import('../src/store.ts')
@@ -175,8 +179,10 @@ test('in shared mode the desktop file does not compete', async () => {
   } finally {
     if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
     else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousPi === undefined) delete process.env['PI_CODING_AGENT_DIR']
+    else process.env['PI_CODING_AGENT_DIR'] = previousPi
     if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
-    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    else process.env['WORKBUDY_PLUGIN_DATA_DIR'] = previousData
     rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -215,11 +221,15 @@ test('a dead session is recovered by re-reading the shared file', async () => {
   // live pair.
   const dir = tempDir()
   const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousPi = process.env['PI_CODING_AGENT_DIR']
   const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
   try {
     const sharedPath = join(dir, 'shared.cn.json')
     writeFileAtomic(sharedPath, serializeForFile(sample))
     process.env['WORKBUDDY_SHARED_AUTH_FILE'] = sharedPath
+    // pi's own store must be isolated: on a real machine it holds a
+    // credential for this provider, and the reconciliation would adopt it.
+    process.env['PI_CODING_AGENT_DIR'] = join(dir, 'pi')
     process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
 
     const { WorkBuddyCredentialStore } = await import('../src/store.ts')
@@ -246,6 +256,8 @@ test('a dead session is recovered by re-reading the shared file', async () => {
   } finally {
     if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
     else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousPi === undefined) delete process.env['PI_CODING_AGENT_DIR']
+    else process.env['PI_CODING_AGENT_DIR'] = previousPi
     if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
     else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
     rmSync(dir, { recursive: true, force: true })
@@ -268,6 +280,79 @@ test('without a shared file there is nothing to recover from', async () => {
   } finally {
     if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
     else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('pi\'s own store wins when it holds a NEWER session', async () => {
+  // `pi login` writes pi's auth.json and NOTHING else - the plugin's own
+  // sign-in path is not involved. So after a `pi login` the shared file
+  // still holds the PREVIOUS pair, and since the shared file outranks
+  // everything, the plugin would keep serving a session the upstream has
+  // already revoked.
+  //
+  // Measured: `pi login` at 11:22 wrote a fresh pair to auth.json while
+  // the shared file still held the 09:55 one; the plugin served the dead
+  // pair and every request was refused.
+  const dir = tempDir()
+  const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousPi = process.env['PI_CODING_AGENT_DIR']
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  try {
+    const sharedPath = join(dir, 'shared.cn.json')
+    const piDir = join(dir, 'pi')
+    mkdirSync(piDir, { recursive: true })
+
+    const jwt = (iat: number, sub: string): string => {
+      const encode = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
+      return `${encode({ alg: 'RS256' })}.${encode({ iat, sub, sub_type: 'user', exp: iat + 86_400_000 })}.sig`
+    }
+    const now = Math.floor(Date.now() / 1000)
+    const older = jwt(now - 3600, 'uid-1')
+    const newer = jwt(now - 60, 'uid-1')
+
+    // The shared file holds the OLDER pair.
+    writeFileAtomic(sharedPath, serializeForFile({
+      accessToken: older,
+      refreshToken: 'rt-old',
+      expiresAtMs: (now - 3600 + 86_400_000) * 1000,
+      domain: 'www.codebuddy.cn',
+      uid: 'uid-1',
+      source: 'oauth',
+      owner: 'plugin',
+    }))
+    // pi's store holds the NEWER one - what `pi login` produced.
+    writeFileSync(join(piDir, 'auth.json'), JSON.stringify({
+      workbuddy: {
+        access: newer,
+        refresh: 'rt-new',
+        expires: (now - 60 + 86_400_000) * 1000,
+        domain: 'www.codebuddy.cn',
+        uid: '',
+      },
+    }))
+
+    process.env['WORKBUDDY_SHARED_AUTH_FILE'] = sharedPath
+    process.env['PI_CODING_AGENT_DIR'] = piDir
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+
+    const { WorkBuddyCredentialStore } = await import('../src/store.ts')
+    const store = new WorkBuddyCredentialStore('cn')
+    const resolved = await store.resolve()
+
+    // The newer pair is served...
+    assert.equal(resolved.refreshToken, 'rt-new')
+    // ...and written back to the shared file, so the OTHER machine picks
+    // it up too.
+    const shared = JSON.parse(readFileSync(sharedPath, 'utf8')) as { auth: { refreshToken: string } }
+    assert.equal(shared.auth.refreshToken, 'rt-new')
+  } finally {
+    if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousPi === undefined) delete process.env['PI_CODING_AGENT_DIR']
+    else process.env['PI_CODING_AGENT_DIR'] = previousPi
     if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
     else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
     rmSync(dir, { recursive: true, force: true })

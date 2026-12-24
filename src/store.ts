@@ -16,6 +16,7 @@
 import {
   desktopSourceDisabled,
   parseWorkBuddyAuth,
+  piAuthPath,
   readDesktopCredential,
   readOwnCredential,
   readSharedCredential,
@@ -29,10 +30,12 @@ import {
   type ReadCredentialResult,
   type WorkBuddyCredential,
 } from './auth.ts'
+import { issuedAtMs } from './auth.ts'
 import { CHAT_PATH, chatBase, JSON_TIMEOUT_MS, REFRESH_PATH, regionOf } from './upstream.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
 import { readAtRestKey } from './at-rest.ts'
 import { readTextIfPresent, withFileLock, writeFileAtomic } from './credential-file.ts'
+import { join } from 'node:path'
 import {
   isAuthoritativeVaultOwner,
   isRenewableCredentialOwner,
@@ -72,6 +75,12 @@ interface WorkBuddyRefreshOutcome {
   domain?: string
 }
 
+/** The provider id pi stores this region's credential under. */
+const PROVIDER_IDS: Readonly<Record<WorkBuddyRegion, string>> = {
+  cn: 'workbuddy',
+  global: 'workbuddy-global',
+}
+
 export class WorkBuddyCredentialStore {
   /** Cache of the last resolved credential, keyed by region. */
   private readonly resolved = new Map<WorkBuddyRegion, WorkBuddyCredential>()
@@ -104,9 +113,33 @@ export class WorkBuddyCredentialStore {
     const desktop = await this.readDesktop()
     const vault = readVaultAccounts(this.region)
 
+    // The shared file follows pi's OWN credential store.
+    //
+    // pi persists the provider's credential in `~/.pi/agent/auth.json`, and
+    // `pi login` writes ONLY that file - the plugin's sign-in path is not
+    // involved. So after a `pi login` the shared file still holds the
+    // PREVIOUS pair, and since the shared file outranks everything, the
+    // plugin would keep serving a session the upstream has already revoked.
+    //
+    // Measured: `pi login` at 11:22 wrote a fresh pair to auth.json while
+    // the shared file still held the 09:55 one; the plugin served the dead
+    // pair and every request was refused.
+    //
+    // So the newer pair wins - and it is written back to the shared file,
+    // which is what the other machine reads.
+    const reconciled = this.reconcileWithPiStore(shared)
+    const effectiveShared = reconciled ?? shared
+
     // Best source: the shared file > the plugin copy > the desktop live file
     // > the most recent vault entry.
-    const best = this.pickBest(own, desktop, vault, shared)
+    //
+    // `own` and `shared` can be the SAME FILE (in shared mode the plugin's
+    // own copy IS the shared file), so when the reconciliation replaced the
+    // shared file's content, `own` must be replaced too - otherwise the
+    // stale copy, read a moment earlier, would outrank the fresh one on
+    // the source ranking.
+    const effectiveOwn = reconciled !== undefined ? { ...reconciled, source: 'plugin' as const } : own
+    const best = this.pickBest(effectiveOwn, desktop, vault, effectiveShared)
     if (best === undefined) {
       throw new Error(
         `workbuddy ${this.region}: no usable credential. Sign in to the WorkBuddy desktop app `
@@ -211,6 +244,75 @@ export class WorkBuddyCredentialStore {
     const path = sharedAuthPath(this.region)
     if (path === undefined) return undefined
     return readSharedCredential(path)
+  }
+
+  /**
+   * pi's own credential store, when it holds one for this provider.
+   *
+   * pi persists the provider's credential in `~/.pi/agent/auth.json` under
+   * the provider's id. `pi login` writes that file and nothing else - the
+   * plugin's own sign-in path is not involved - so this is where a
+   * credential signed in outside the plugin ends up.
+   */
+  private readPiStore(): WorkBuddyCredential | undefined {
+    const path = piAuthPath()
+    const text = readTextIfPresent(path)
+    if (text === undefined) return undefined
+    try {
+      const document = JSON.parse(text) as Record<string, unknown>
+      const entry = document[PROVIDER_IDS[this.region]]
+      if (typeof entry !== 'object' || entry === null) return undefined
+      const record = entry as Record<string, unknown>
+      const access = typeof record['access'] === 'string' ? record['access'] : ''
+      if (access === '') return undefined
+      return parseWorkBuddyAuth(JSON.stringify({
+        auth: {
+          accessToken: access,
+          refreshToken: typeof record['refresh'] === 'string' ? record['refresh'] : '',
+          expiresAt: typeof record['expires'] === 'number' ? record['expires'] : 0,
+          domain: typeof record['domain'] === 'string' ? record['domain'] : '',
+        },
+        account: { uid: typeof record['uid'] === 'string' ? record['uid'] : '' },
+      }), 'oauth', path)
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Adopt pi's credential when it is NEWER than the shared file's, and
+   * write it back to the shared file.
+   *
+   * "Newer" is decided by the JWT's issuance time, not by the file's
+   * mtime: a file can be rewritten with the same pair, and the pair's own
+   * issuance is the only fact that orders two sessions.
+   */
+  private reconcileWithPiStore(shared: WorkBuddyCredential | undefined): WorkBuddyCredential | undefined {
+    const fromPi = this.readPiStore()
+    if (fromPi === undefined) return undefined
+
+    if (shared === undefined) {
+      // No shared file yet: nothing to reconcile against, but the shared
+      // path may still be configured, so seed it.
+      const path = sharedAuthPath(this.region)
+      if (path !== undefined && sharedAuthActive(this.region)) {
+        writeFileAtomic(path, serializeForFile(fromPi))
+        this.log?.(`workbuddy ${this.region}: seeded the shared credential file from pi's store`)
+      }
+      return fromPi
+    }
+
+    if (fromPi.accessToken === shared.accessToken) return undefined
+    if (issuedAtMs(fromPi.accessToken) <= issuedAtMs(shared.accessToken)) return undefined
+
+    // pi holds a newer pair. It becomes the shared file's content, so the
+    // other machine picks it up too.
+    const path = sharedAuthPath(this.region)
+    if (path !== undefined && sharedAuthActive(this.region)) {
+      writeFileAtomic(path, serializeForFile(fromPi))
+      this.log?.(`workbuddy ${this.region}: adopted the newer credential from pi's store`)
+    }
+    return fromPi
   }
 
   /** Current status, without network I/O (reads the at-rest key lazily). */
