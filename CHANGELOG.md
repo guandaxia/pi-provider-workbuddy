@@ -43,6 +43,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The rotation is locked even without a shared file.** pi's extensions are
+  GLOBAL: every pi instance on the machine loads this plugin and touches
+  the same account, whatever directory it was started in. Without a shared
+  file there was no lock at all, so two instances could refresh at once.
+  The lock is now the credential file's own lock in shared mode, and a
+  fixed name in the plugin's directory otherwise - so every instance on
+  the machine contends for it.
 - **A second instance no longer kills the session.** The upstream's refresh
   token is single-use AND the upstream does reuse detection: when any member
   of a token family presents a rotated refresh token, the WHOLE family is

@@ -15,6 +15,7 @@
 
 import {
   desktopSourceDisabled,
+  ownAuthPath,
   parseWorkBuddyAuth,
   piAuthPath,
   readDesktopCredential,
@@ -179,34 +180,54 @@ export class WorkBuddyCredentialStore {
    * the file's lock and the result is written back to that file, so the
    * other machine reads the new pair on its next request.
    *
+   * WITHOUT a shared file the lock still matters, because pi's extensions
+   * are GLOBAL: every pi instance on the machine loads this plugin and
+   * touches the same account, whatever directory it was started in. Two
+   * instances refreshing at once would kill each other's session.
+   *
    * The loser of the race is not a failure: the winner has already written
-   * the new pair to the shared file, so re-reading it IS the fix. That
-   * re-read is what this method does before giving up.
+   * the new pair to the file, so re-reading it IS the fix. That re-read
+   * happens UNDER the lock, because the lock may have been held by an
+   * instance that rotated while this one waited.
    */
   private async refreshShared(credential: WorkBuddyCredential): Promise<WorkBuddyCredential> {
     const sharedPath = sharedAuthActive(this.region) ? sharedAuthPath(this.region) : undefined
 
-    // BEFORE rotating: is the shared file already holding a NEWER pair?
-    //
-    // This is the guard that keeps two pi instances from killing each
-    // other. The upstream's refresh token is single-use and its reuse
-    // detection revokes the whole family when a rotated token is presented
-    // again - so an instance that refreshes a pair another instance has
-    // already rotated gets BOTH sessions revoked.
-    //
-    // Measured: a session signed in at 14:15 died 96 seconds later while a
-    // second pi instance was running.
-    if (sharedPath !== undefined) {
-      const current = this.readShared(sharedPath)
-      if (current !== undefined && current.accessToken !== credential.accessToken) {
-        const currentIssued = issuedAtMs(current.accessToken)
-        const mineIssued = issuedAtMs(credential.accessToken)
-        if (currentIssued !== 0 && (mineIssued === 0 || currentIssued > mineIssued)) {
-          this.log?.(`workbuddy ${this.region}: adopted the newer credential from the shared file`)
-          this.resolved.set(this.region, current)
-          return current
-        }
-      }
+    // The file the rotation is guarded by, and the file the new pair is
+    // written to. In shared mode they are the same file; otherwise the
+    // lock is a fixed name in the plugin's own directory, so every
+    // instance on the machine contends for it.
+    const ownPath = ownAuthPath(this.region)
+    const lockTarget = sharedPath ?? ownPath
+
+    /**
+     * Is the file already holding a NEWER pair than the one in hand?
+     *
+     * This is the guard that keeps two pi instances from killing each
+     * other. The upstream's refresh token is single-use and its reuse
+     * detection revokes the whole family when a rotated token is
+     * presented again - so an instance that refreshes a pair another
+     * instance has already rotated gets BOTH sessions revoked.
+     *
+     * Measured: a session signed in at 14:15 died 96 seconds later while a
+     * second pi instance was running.
+     */
+    const newerExists = (): WorkBuddyCredential | undefined => {
+      const current = sharedPath !== undefined ? this.readShared(sharedPath) : this.readOwn(ownPath)
+      if (current === undefined) return undefined
+      if (current.accessToken === credential.accessToken) return undefined
+      const currentIssued = issuedAtMs(current.accessToken)
+      const mineIssued = issuedAtMs(credential.accessToken)
+      if (currentIssued !== 0 && (mineIssued === 0 || currentIssued > mineIssued)) return current
+      return undefined
+    }
+
+    // Before taking the lock: a newer pair may already be there.
+    const alreadyNewer = newerExists()
+    if (alreadyNewer !== undefined) {
+      this.log?.(`workbuddy ${this.region}: adopted the newer credential from the file`)
+      this.resolved.set(this.region, alreadyNewer)
+      return alreadyNewer
     }
 
     const rotate = async (): Promise<WorkBuddyCredential> => {
@@ -220,15 +241,13 @@ export class WorkBuddyCredentialStore {
         return refreshed
       } catch (error) {
         this.log?.(`workbuddy ${this.region}: token refresh failed: ${String(error)}`)
-        // The shared file may already hold the pair another machine just
+        // The file may already hold the pair another instance just
         // rotated. Re-reading it is the recovery; only if that fails too is
         // this machine's credential really dead.
-        if (sharedPath !== undefined) {
-          const latest = this.readShared(sharedPath)
-          if (latest !== undefined && latest.accessToken !== credential.accessToken) {
-            this.log?.(`workbuddy ${this.region}: adopted the token pair another machine rotated`)
-            return latest
-          }
+        const latest = sharedPath !== undefined ? this.readShared(sharedPath) : this.readOwn(ownPath)
+        if (latest !== undefined && latest.accessToken !== credential.accessToken) {
+          this.log?.(`workbuddy ${this.region}: adopted the token pair another instance rotated`)
+          return latest
         }
         // An expired token with a failed refresh is still worth trying once —
         // some gateways answer 200 past the stated expiry.
@@ -239,28 +258,23 @@ export class WorkBuddyCredentialStore {
       }
     }
 
-    if (sharedPath === undefined) return await rotate()
     try {
-      return await withFileLock(sharedPath, async () => {
+      return await withFileLock(lockTarget, async () => {
         // The lock may have been held by ANOTHER instance that rotated the
         // pair while this one waited. Re-read under the lock: rotating a
         // pair that is already stale would get the family revoked.
-        const current = this.readShared(sharedPath!)
-        if (current !== undefined && current.accessToken !== credential.accessToken) {
-          const currentIssued = issuedAtMs(current.accessToken)
-          const mineIssued = issuedAtMs(credential.accessToken)
-          if (currentIssued !== 0 && (mineIssued === 0 || currentIssued > mineIssued)) {
-            this.log?.(`workbuddy ${this.region}: adopted the newer credential another instance rotated`)
-            this.resolved.set(this.region, current)
-            return current
-          }
+        const current = newerExists()
+        if (current !== undefined) {
+          this.log?.(`workbuddy ${this.region}: adopted the newer credential another instance rotated`)
+          this.resolved.set(this.region, current)
+          return current
         }
         return await rotate()
       })
     } catch (error) {
-      // The lock could not be taken (another machine holds it for longer than
-      // the timeout). Re-read the file: the holder may have finished.
-      const latest = this.readShared(sharedPath)
+      // The lock could not be taken (another instance holds it for longer
+      // than the timeout). Re-read the file: the holder may have finished.
+      const latest = sharedPath !== undefined ? this.readShared(sharedPath) : this.readOwn(ownPath)
       if (latest !== undefined && !this.needsRefresh(latest)) return latest
       throw error
     }
@@ -268,6 +282,17 @@ export class WorkBuddyCredentialStore {
 
   /** Read the shared credential file, if it holds a usable credential. */
   private readShared(path: string): WorkBuddyCredential | undefined {
+    const text = readTextIfPresent(path)
+    if (text === undefined) return undefined
+    try {
+      return parseWorkBuddyAuth(text, 'plugin', path)
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Read a specific credential file, if it holds a usable credential. */
+  private readOwn(path: string): WorkBuddyCredential | undefined {
     const text = readTextIfPresent(path)
     if (text === undefined) return undefined
     try {

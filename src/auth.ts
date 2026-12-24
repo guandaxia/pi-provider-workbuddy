@@ -485,7 +485,7 @@ export function sharedAuthActive(region: WorkBuddyRegion): boolean {
  * one job. Otherwise it is the plugin's own directory, or the portable
  * override.
  */
-function ownAuthPath(region: WorkBuddyRegion): string {
+export function ownAuthPath(region: WorkBuddyRegion): string {
   const shared = sharedAuthPath(region)
   if (shared !== undefined) return shared
   const override = nonEmpty(process.env[WORKBUDDY_PLUGIN_AUTH_ENV])

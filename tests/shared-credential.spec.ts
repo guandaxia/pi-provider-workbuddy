@@ -287,6 +287,71 @@ test('without a shared file there is nothing to recover from', async () => {
   }
 })
 
+test('without a shared file the rotation is still locked', async () => {
+  // pi's extensions are GLOBAL: every pi instance on the machine loads
+  // this plugin and touches the same account, whatever directory it was
+  // started in. So without a shared file there is still more than one
+  // process that can refresh, and the lock has to cover that case too.
+  const dir = tempDir()
+  const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousPi = process.env['PI_CODING_AGENT_DIR']
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  try {
+    const piDir = join(dir, 'pi')
+    mkdirSync(piDir, { recursive: true })
+    delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    process.env['PI_CODING_AGENT_DIR'] = piDir
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+
+    const jwt = (iat: number, sub: string): string => {
+      const encode = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
+      return `${encode({ alg: 'RS256' })}.${encode({ iat, sub, sub_type: 'user', exp: iat + 86_400_000 })}.sig`
+    }
+    const now = Math.floor(Date.now() / 1000)
+    const OLD = jwt(now - 3600, 'uid-1')
+    const NEW = jwt(now - 60, 'uid-1')
+
+    // The plugin's own file holds the OLD pair, and pi's store holds a
+    // NEWER one - what another instance rotated while this one waited.
+    const { ownAuthPath } = await import('../src/auth.ts')
+    writeFileAtomic(ownAuthPath('cn'), serializeForFile({
+      accessToken: OLD,
+      refreshToken: 'rt-old',
+      expiresAtMs: (now - 3600 + 86_400_000) * 1000,
+      domain: 'www.codebuddy.cn',
+      uid: 'uid-1',
+      source: 'oauth',
+      owner: 'plugin',
+    }))
+    writeFileSync(join(piDir, 'auth.json'), JSON.stringify({
+      workbuddy: {
+        access: NEW,
+        refresh: 'rt-new',
+        expires: (now - 60 + 86_400_000) * 1000,
+        domain: 'www.codebuddy.cn',
+        uid: '',
+      },
+    }))
+
+    const { WorkBuddyCredentialStore } = await import('../src/store.ts')
+    const store = new WorkBuddyCredentialStore('cn')
+    const resolved = await store.resolve()
+
+    // The newer pair is adopted, and the old one is never presented to
+    // the upstream - so the family is not revoked.
+    assert.equal(resolved.accessToken, NEW)
+    assert.equal(resolved.refreshToken, 'rt-new')
+  } finally {
+    if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousPi === undefined) delete process.env['PI_CODING_AGENT_DIR']
+    else process.env['PI_CODING_AGENT_DIR'] = previousPi
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('a second instance does NOT rotate a pair the first one rotated', async () => {
   // THE guard that keeps two pi instances from killing each other.
   //
