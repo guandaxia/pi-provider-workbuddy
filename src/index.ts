@@ -433,6 +433,17 @@ export default async function (pi: ExtensionAPI) {
           continue
         }
         lines.push(`${label}: ${status.label ?? '已登录'}（来源 ${status.source}）`)
+        // The owner says whether the plugin may renew this session. A
+        // read-only owner (the desktop app's file, an imported copy) means
+        // the token dies with its session and the plugin will not renew it.
+        if (status.owner !== undefined && status.owner !== 'plugin') {
+          lines.push(`  会话归属 ${status.owner}（只读：插件不会刷新它，token 过期后需要重新登录）`)
+        }
+        // A shared file means the session is deliberately shared with another
+        // machine; saying so keeps "the token changed" from being a mystery.
+        if (status.shared) {
+          lines.push(`  共享会话：${status.shared}`)
+        }
         if (status.expiresAtMs !== undefined && status.expiresAtMs > 0) {
           const minutes = Math.round((status.expiresAtMs - Date.now()) / 60000)
           lines.push(`  token ${minutes >= 0 ? `${minutes} 分钟后过期` : '已过期，将在下次请求时刷新'}`)
@@ -537,6 +548,105 @@ export default async function (pi: ExtensionAPI) {
         catalogs.delete(region)
       }
       await ctx.ui.notify(`已清除 ${regions.map(region => PROVIDER_IDS[region]).join(', ')} 的本地凭据（不影响桌面端登录）`, 'info')
+    },
+  })
+
+  pi.registerCommand('workbuddy.export', {
+    description: '导出本区的账号凭据到文件（可在另一台机器上导入）',
+    handler: async (args, ctx) => {
+      const target = args.trim().toLowerCase()
+      const region: WorkBuddyRegion = target === 'global' ? 'global' : 'cn'
+      const store = storeFor(region)
+      const members = await store.poolMembers()
+      const transferable = members.filter(member => member.credential.source !== 'desktop')
+      if (transferable.length === 0) {
+        await ctx.ui.notify(
+          `${PROVIDER_NAMES[region]}：没有可导出的凭据。桌面端的登录态不导出——导出它会把桌面 App 的会话一并交给另一台机器。`,
+          'warning',
+        )
+        return
+      }
+      const { exportTransferFile, transferExportPath, writeTransferFile } = await import('./transfer.ts')
+      const path = transferExportPath(region)
+      writeTransferFile(path, exportTransferFile(region, transferable.map(member => member.credential)))
+      await ctx.ui.notify(
+        `已导出 ${transferable.length} 个账号到 ${path}\n`
+        + '把这个文件传到另一台机器，然后运行 /workbuddy.import <路径>。\n'
+        + '注意：导入的凭据可以请求上游，但插件不会续期它（刷新令牌属于签发它的那次会话）。',
+        'info',
+      )
+    },
+  })
+
+  pi.registerCommand('workbuddy.import', {
+    description: '从凭据文件导入账号：/workbuddy.import <路径> [cn|global]',
+    handler: async (args, ctx) => {
+      const parts = args.trim().split(/\s+/).filter(part => part !== '')
+      if (parts.length === 0) {
+        await ctx.ui.notify('用法：/workbuddy.import <凭据文件路径> [cn|global]', 'warning')
+        return
+      }
+      const path = parts[0]!
+      const region: WorkBuddyRegion = parts[1] === 'global' ? 'global' : 'cn'
+      try {
+        const { importTransferRecords, readTransferFile } = await import('./transfer.ts')
+        const records = readTransferFile(path)
+        const result = importTransferRecords(region, records)
+        stores.get(region)?.invalidate()
+        const lines = [`${PROVIDER_NAMES[region]}：导入 ${result.imported} 个账号`]
+        if (result.skipped > 0) {
+          lines.push(`跳过 ${result.skipped} 个：${result.reasons.join('；')}`)
+        }
+        lines.push('导入的凭据只读：插件不会刷新它（刷新令牌属于签发它的那次会话）。')
+        await ctx.ui.notify(lines.join('\n'), 'info')
+        await fetchCatalog(region, true)
+      } catch (error) {
+        await ctx.ui.notify(`导入失败：${error instanceof Error ? error.message : String(error)}`, 'warning')
+      }
+    },
+  })
+
+  pi.registerCommand('workbuddy.share', {
+    description: '把本区的凭据写进共享文件（两台机器共用一份会话）：/workbuddy.share <路径> [cn|global]',
+    handler: async (args, ctx) => {
+      const parts = args.trim().split(/\s+/).filter(part => part !== '')
+      if (parts.length === 0) {
+        await ctx.ui.notify(
+          '用法：/workbuddy.share <共享文件路径> [cn|global]\n'
+          + '这个文件要放在两台机器都能读写的地方（同步盘 / 共享盘）。\n'
+          + '之后在两台机器上都设置 WORKBUDDY_SHARED_AUTH_FILE=<同一个路径>。',
+          'warning',
+        )
+        return
+      }
+      const path = parts[0]!
+      const region: WorkBuddyRegion = parts[1] === 'global' ? 'global' : 'cn'
+      const store = storeFor(region)
+      const members = await store.poolMembers()
+      const credential = members.find(member => member.credential.owner === 'plugin')?.credential
+        ?? members.find(member => member.credential.source !== 'desktop')?.credential
+      if (credential === undefined) {
+        await ctx.ui.notify(
+          `${PROVIDER_NAMES[region]}：没有可共享的凭据。\n`
+          + '先运行 /login ' + PROVIDER_IDS[region] + ' 拿一份插件自己的会话（桌面端的登录态不能共享——'
+          + '它的 refresh token 属于桌面 App，刷新会作废桌面端的会话）。',
+          'warning',
+        )
+        return
+      }
+      try {
+        const { serializeForFile } = await import('./auth.ts')
+        const { writeFileAtomic } = await import('./credential-file.ts')
+        writeFileAtomic(path, serializeForFile(credential))
+        await ctx.ui.notify(
+          `已写入共享文件：${path}\n`
+          + '另一台机器上设置 WORKBUDDY_SHARED_AUTH_FILE=' + path + ' 即可读同一份会话。\n'
+          + '注意：共享的是「一份会话」。谁先刷新 token，文件里的那一对就换新，两台都会读到新的。',
+          'info',
+        )
+      } catch (error) {
+        await ctx.ui.notify(`写入失败：${error instanceof Error ? error.message : String(error)}`, 'warning')
+      }
     },
   })
 

@@ -5,6 +5,57 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Session ownership.** Every credential now carries an owner: `plugin`
+  (the plugin's own `/login`), `desktop` (the desktop app's file),
+  `import` (a credential the user brought in) or `unknown`. The owner
+  travels with the document, so it survives a restart.
+- **`/workbuddy.export` and `/workbuddy.import`.** Export the region's
+  accounts to a transfer file and import them on another machine. The file
+  format is the one sibling tools for the same upstream use (a JSON array
+  with `access_token` / `refresh_token` / `uid` / `domain` / `expiresAt`,
+  optionally wrapped in `accounts` / `data` / `records`), so a file they
+  wrote can be imported here. The desktop app's own login is never
+  exported - handing away its refresh token would break that session.
+- **`WORKBUDDY_IGNORE_DESKTOP=1`.** Turns the desktop app's auth file off
+  entirely, for machines that do not use the desktop app.
+- **A credential file that two machines share.**
+  `WORKBUDDY_SHARED_AUTH_FILE` points at a file both machines can read and
+  write (a synced folder, a shared volume). There is then ONE token pair
+  for the account, in ONE place, instead of two machines holding two copies
+  of a one-time secret. A refresh takes the file's lock, rotates the pair,
+  and writes it back, so the other machine reads the new pair on its next
+  request. The loser of a rotation race re-reads the file and adopts the
+  winner's pair rather than reporting the credential as dead.
+- **`/workbuddy.share <路径>`.** Writes the plugin's own session into a
+  shared file. The desktop app's login is not shareable: its refresh token
+  belongs to the desktop app, and rotating it here would log the app out.
+
+### Fixed
+
+- **A credential the plugin did not issue is never renewed.** The
+  upstream's refresh token is single-use: presenting it yields a new one
+  and invalidates the old one. A refresh token read out of the desktop
+  app's file IS the desktop app's refresh token, so renewing it here
+  logged the desktop app out (`12153 invalid_grant`) while the plugin
+  carried on with the new pair. The plugin now renews only its own
+  sign-ins; desktop and imported credentials are read-only, and their
+  expiry is reported honestly instead of being silently extended.
+- **An explicitly chosen session outranks the desktop file.** The
+  ranking used to put the desktop file ahead of the OAuth vault, so a
+  `/login` was silently ignored in favour of the desktop app's file - which
+  is exactly the file that a sign-in on another machine had revoked.
+  Measured: a `/login` on macOS made the Windows desktop app's stored
+  token answer 401 while its `expiresAt` still read 2027-01-20. The
+  owner's session now wins.
+- **A read-only credential is re-read on every request.** It was cached
+  like any other, so the desktop app's fresh sign-in would never be
+  picked up and the plugin kept serving the token that had just been
+  replaced.
+
 ## [0.3.0]
 
 The npm release is `0.2.0`; this fork's `0.3.0` adds the account pool and

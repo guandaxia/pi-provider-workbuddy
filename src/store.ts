@@ -14,11 +14,16 @@
  */
 
 import {
+  desktopSourceDisabled,
+  parseWorkBuddyAuth,
   readDesktopCredential,
   readOwnCredential,
+  readSharedCredential,
   readVaultAccounts,
   saveOwnCredential,
   saveVaultAccount,
+  serializeForFile,
+  sharedAuthPath,
   workbuddyAccountId,
   type ReadCredentialResult,
   type WorkBuddyCredential,
@@ -26,6 +31,13 @@ import {
 import { CHAT_PATH, chatBase, JSON_TIMEOUT_MS, REFRESH_PATH, regionOf } from './upstream.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
 import { readAtRestKey } from './at-rest.ts'
+import { readTextIfPresent, withFileLock, writeFileAtomic } from './credential-file.ts'
+import {
+  isAuthoritativeVaultOwner,
+  isRenewableCredentialOwner,
+  ownerOfSource,
+  type WorkBuddyCredentialOwner,
+} from './credential-owner.ts'
 import { readPoolState, type PoolMember, type PoolState } from './pool.ts'
 
 export interface WorkBuddyAuthStatus {
@@ -36,6 +48,10 @@ export interface WorkBuddyAuthStatus {
   /** Epoch ms the access token expires; 0 = unknown. */
   expiresAtMs?: number
   source?: WorkBuddyCredential['source']
+  /** Which session owns the credential, and whether it may be renewed. */
+  owner?: WorkBuddyCredentialOwner
+  /** The shared credential file, when one is configured. */
+  shared?: string
   /** Skipped candidate paths with reasons (diagnostics, no secrets). */
   candidates: ReadCredentialResult['candidates']
 }
@@ -65,17 +81,24 @@ export class WorkBuddyCredentialStore {
    * Resolve the credential for the next request, refreshing when the token
    * is expired (or has no stated expiry and was never refreshed). Throws a
    * plain Error with the actionable advice when nothing usable exists.
+   *
+   * Only a credential the plugin itself issued may be refreshed. A desktop
+   * file's refresh token belongs to the desktop app's session, and the
+   * upstream's refresh token is single-use — rotating it here would log the
+   * desktop app out. See `credential-owner.ts`.
    */
   async resolve(): Promise<WorkBuddyCredential> {
     const cached = this.resolved.get(this.region)
     if (cached !== undefined && !this.needsRefresh(cached)) return cached
 
     const own = readOwnCredential(this.region)
+    const shared = this.readSharedSource()
     const desktop = await this.readDesktop()
     const vault = readVaultAccounts(this.region)
 
-    // Best source: plugin copy > desktop live file > most recent vault entry.
-    const best = this.pickBest(own, desktop, vault)
+    // Best source: the shared file > the plugin copy > the desktop live file
+    // > the most recent vault entry.
+    const best = this.pickBest(own, desktop, vault, shared)
     if (best === undefined) {
       throw new Error(
         `workbuddy ${this.region}: no usable credential. Sign in to the WorkBuddy desktop app `
@@ -84,30 +107,111 @@ export class WorkBuddyCredentialStore {
     }
 
     let credential = best
-    if (this.needsRefresh(credential) && credential.refreshToken !== '') {
+    // The refresh token travels to the refresh endpoint and NOWHERE else.
+    // Only the plugin's own session may be rotated there.
+    if (this.mayRefresh(credential) && this.needsRefresh(credential) && credential.refreshToken !== '') {
+      credential = await this.refreshShared(credential)
+    }
+
+    // A read-only credential is NOT cached: its file may be rewritten by the
+    // desktop app at any moment (a fresh sign-in lands as a new file), and a
+    // cached copy would keep serving the token that was just replaced. The
+    // read is cheap — the at-rest key stays in memory.
+    if (this.isCacheable(credential)) {
+      this.resolved.set(this.region, credential)
+    } else {
+      this.resolved.delete(this.region)
+    }
+    return credential
+  }
+
+  /**
+   * Rotate a renewable credential's token pair, and write the new pair where
+   * the other machine will find it.
+   *
+   * TWO MACHINES, ONE SESSION
+   *
+   * The upstream's refresh token is single-use and the account keeps one
+   * session, so a refresh is a one-shot resource: whoever rotates first
+   * invalidates everyone else's copy. When the credential file is SHARED
+   * (`WORKBUDDY_SHARED_AUTH_FILE`), the rotation therefore happens under
+   * the file's lock and the result is written back to that file, so the
+   * other machine reads the new pair on its next request.
+   *
+   * The loser of the race is not a failure: the winner has already written
+   * the new pair to the shared file, so re-reading it IS the fix. That
+   * re-read is what this method does before giving up.
+   */
+  private async refreshShared(credential: WorkBuddyCredential): Promise<WorkBuddyCredential> {
+    const sharedPath = sharedAuthPath(this.region)
+    const rotate = async (): Promise<WorkBuddyCredential> => {
       try {
-        credential = await this.refresh(credential)
-        saveOwnCredential(this.region, credential)
+        const refreshed = await this.refresh(credential)
+        if (sharedPath !== undefined) {
+          writeFileAtomic(sharedPath, serializeForFile(refreshed))
+        } else {
+          saveOwnCredential(this.region, refreshed)
+        }
+        return refreshed
       } catch (error) {
         this.log?.(`workbuddy ${this.region}: token refresh failed: ${String(error)}`)
+        // The shared file may already hold the pair another machine just
+        // rotated. Re-reading it is the recovery; only if that fails too is
+        // this machine's credential really dead.
+        if (sharedPath !== undefined) {
+          const latest = this.readShared(sharedPath)
+          if (latest !== undefined && latest.accessToken !== credential.accessToken) {
+            this.log?.(`workbuddy ${this.region}: adopted the token pair another machine rotated`)
+            return latest
+          }
+        }
         // An expired token with a failed refresh is still worth trying once —
         // some gateways answer 200 past the stated expiry.
         if (credential.expiresAtMs !== 0 && credential.expiresAtMs <= Date.now()) {
           throw error
         }
+        return credential
       }
     }
 
-    this.resolved.set(this.region, credential)
-    return credential
+    if (sharedPath === undefined) return await rotate()
+    try {
+      return await withFileLock(sharedPath, rotate)
+    } catch (error) {
+      // The lock could not be taken (another machine holds it for longer than
+      // the timeout). Re-read the file: the holder may have finished.
+      const latest = this.readShared(sharedPath)
+      if (latest !== undefined && !this.needsRefresh(latest)) return latest
+      throw error
+    }
+  }
+
+  /** Read the shared credential file, if it holds a usable credential. */
+  private readShared(path: string): WorkBuddyCredential | undefined {
+    const text = readTextIfPresent(path)
+    if (text === undefined) return undefined
+    try {
+      return parseWorkBuddyAuth(text, 'plugin', path)
+    } catch {
+      return undefined
+    }
+  }
+
+  /** The shared credential file's content, when one is configured. */
+  private readSharedSource(): WorkBuddyCredential | undefined {
+    const path = sharedAuthPath(this.region)
+    if (path === undefined) return undefined
+    return readSharedCredential(path)
   }
 
   /** Current status, without network I/O (reads the at-rest key lazily). */
   async status(): Promise<WorkBuddyAuthStatus> {
     const desktop = await this.readDesktop()
     const own = readOwnCredential(this.region)
+    const shared = this.readSharedSource()
     const vault = readVaultAccounts(this.region)
-    const best = this.pickBest(own, desktop, vault)
+    const best = this.pickBest(own, desktop, vault, shared)
+    const sharedPath = sharedAuthPath(this.region)
     return {
       region: this.region,
       signedIn: best !== undefined,
@@ -115,7 +219,9 @@ export class WorkBuddyCredentialStore {
         label: best.nickname ?? best.displayName ?? best.uid,
         expiresAtMs: best.expiresAtMs,
         source: best.source,
+        owner: this.ownerOf(best),
       },
+      ...sharedPath === undefined ? {} : { shared: sharedPath },
       candidates: desktop.candidates,
     }
   }
@@ -134,6 +240,7 @@ export class WorkBuddyCredentialStore {
    */
   async poolMembers(): Promise<PoolMember[]> {
     const own = readOwnCredential(this.region)
+    const shared = this.readSharedSource()
     const desktop = await this.readDesktop()
     const vault = readVaultAccounts(this.region)
 
@@ -147,6 +254,7 @@ export class WorkBuddyCredentialStore {
         expiresAtMs: credential.expiresAtMs,
       })
     }
+    if (shared !== undefined) add(shared)
     if (own !== undefined) add(own)
     if (desktop?.credential !== undefined) add(desktop.credential)
     for (const credential of vault.values()) add(credential)
@@ -166,9 +274,19 @@ export class WorkBuddyCredentialStore {
 
   /** Run the OAuth flow's collected account through the vault + selection. */
   acceptOAuthCredential(credential: WorkBuddyCredential): string {
-    const accountId = saveVaultAccount(this.region, credential)
-    this.resolved.set(this.region, credential)
-    return accountId
+    const owned: WorkBuddyCredential = { ...credential, owner: 'plugin' }
+    // A shared credential file IS the account's session, so a sign-in has to
+    // land there: the other machine reads that file, and a session that
+    // exists only in this machine's vault would be the second, competing
+    // session the shared file exists to avoid.
+    const sharedPath = sharedAuthPath(this.region)
+    if (sharedPath !== undefined) {
+      writeFileAtomic(sharedPath, serializeForFile(owned))
+    } else {
+      saveVaultAccount(this.region, owned)
+    }
+    this.resolved.set(this.region, owned)
+    return workbuddyAccountId(owned)
   }
 
   private needsRefresh(credential: WorkBuddyCredential): boolean {
@@ -179,6 +297,21 @@ export class WorkBuddyCredentialStore {
   }
 
   private async readDesktop(): Promise<ReadCredentialResult> {
+    // The desktop app is one source among several, and on a machine that
+    // does not use it, probing for it is pure cost: every miss walks the
+    // app-bundle candidates and (with no app installed) finds nothing. The
+    // switch turns the source off entirely.
+    if (desktopSourceDisabled()) {
+      return { candidates: [] }
+    }
+    // A SHARED credential file means the account's one session lives in that
+    // file. The desktop app's file would then be a SECOND session for the
+    // same account - exactly the thing sharing exists to avoid - and the
+    // two would evict each other on every sign-in. So in shared mode the
+    // desktop file is not consulted at all.
+    if (sharedAuthPath(this.region) !== undefined) {
+      return { candidates: [] }
+    }
     let openField: ((value: unknown) => string | undefined) | undefined
     try {
       const key = await readAtRestKey()
@@ -200,25 +333,78 @@ export class WorkBuddyCredentialStore {
     return readDesktopCredential(this.region, openField)
   }
 
-  /** Best of the available sources; the desktop live file wins ties only on rank. */
+  /** Best of the available sources. */
   private pickBest(
     own: WorkBuddyCredential | undefined,
     desktop: ReadCredentialResult | undefined,
     vault: Map<string, WorkBuddyCredential>,
+    shared?: WorkBuddyCredential,
   ): WorkBuddyCredential | undefined {
     const candidates: WorkBuddyCredential[] = []
+    // The shared file comes FIRST: when one is configured it IS the
+    // account's single session, and every other source is a copy of it that
+    // the other machine may already have invalidated.
+    if (shared !== undefined) candidates.push(shared)
     if (own !== undefined) candidates.push({ ...own, source: 'plugin' })
     if (desktop?.credential !== undefined) candidates.push(desktop.credential)
-    candidates.push(...vault.values())
+    for (const credential of vault.values()) candidates.push(credential)
     if (candidates.length === 0) return undefined
-    // Rank: plugin refreshed copy first (strictly newer than the app's write),
-    // then the desktop live file, then whichever vault entry has the token
-    // furthest from expiry. RefreshedAt ordering inside one source is not
-    // tracked; expiry is the tie-breaker, never the primary signal (a revoked
-    // backup keeps a far-future expiresAt — the live file wins by RANK).
-    const rank: Record<WorkBuddyCredential['source'], number> = { plugin: 0, desktop: 1, oauth: 2, env: 3 }
-    return candidates.sort((a, b) => rank[a.source] - rank[b.source]
+
+    // Rank by OWNER first, then by file source.
+    //
+    // The owner is what decides authority, and authority is the whole point:
+    // a credential the user explicitly signed in with (the plugin's own
+    // `/login`, or an imported one) outranks a desktop file that merely
+    // happens to describe the same account. The desktop file's session may
+    // have been revoked on another machine — measured: a `/login` on macOS
+    // made the Windows desktop app's stored token answer 401 while its
+    // `expiresAt` still read 2027-01-20 — and preferring it would silently
+    // move every request onto a dead session.
+    //
+    // Within one owner, the plugin's own refreshed copy wins (it is strictly
+    // newer than what the app last wrote), then the desktop live file, then
+    // whichever vault entry has the token furthest from expiry. Expiry is
+    // only a tie-breaker: a revoked backup keeps a far-future expiresAt, so
+    // it can never outrank a fresher session by itself.
+    const ownerRank: Record<WorkBuddyCredentialOwner, number> = {
+      plugin: 0,
+      import: 1,
+      desktop: 2,
+      unknown: 3,
+    }
+    const sourceRank: Record<WorkBuddyCredential['source'], number> = { plugin: 0, oauth: 1, desktop: 2, env: 3 }
+    return candidates.sort((a, b) => ownerRank[this.ownerOf(a)] - ownerRank[this.ownerOf(b)]
+      || sourceRank[a.source] - sourceRank[b.source]
       || b.expiresAtMs - a.expiresAtMs)[0]
+  }
+
+  /** The session a credential belongs to. */
+  private ownerOf(credential: WorkBuddyCredential): WorkBuddyCredentialOwner {
+    return credential.owner ?? ownerOfSource(credential.source)
+  }
+
+  /**
+   * Whether the plugin may rotate this credential's refresh token.
+   *
+   * Only the plugin's own sign-in may. A desktop file's refresh token IS
+   * the desktop app's refresh token, and the upstream's refresh token is
+   * single-use — rotating it here would log the desktop app out with
+   * `12153 invalid_grant` while this plugin carried on with the new pair.
+   */
+  private mayRefresh(credential: WorkBuddyCredential): boolean {
+    return isRenewableCredentialOwner(this.ownerOf(credential))
+  }
+
+  /**
+   * Whether a resolved credential may be cached.
+   *
+   * A read-only credential is re-read on every request: the file it lives in
+   * may be rewritten at any moment (the desktop app signs in again, the user
+   * imports a new copy), and a cached copy would keep serving the token that
+   * was just replaced. The read is cheap — the at-rest key stays in memory.
+   */
+  private isCacheable(credential: WorkBuddyCredential): boolean {
+    return isAuthoritativeVaultOwner(this.ownerOf(credential))
   }
 
   /**
@@ -270,6 +456,10 @@ export class WorkBuddyCredentialStore {
         ? { domain: data['domain'] as string }
         : {}),
       source: 'plugin',
+      // The refreshed pair is the plugin's own session, whatever it was
+      // before. Only a plugin-owned credential reaches this method, but
+      // stating it keeps the owner stable across the write.
+      owner: 'plugin',
     }
   }
 }

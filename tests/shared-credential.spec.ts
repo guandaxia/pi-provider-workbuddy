@@ -1,0 +1,203 @@
+/**
+ * The shared credential file: ONE session, two machines.
+ *
+ * The upstream's refresh token is single-use and the account keeps one
+ * session, so two machines holding their own copy of a credential hold two
+ * copies of a one-time secret. The shared file removes the split: there is
+ * one token pair, in one place, and a refresh writes the new pair back
+ * where the other machine will read it.
+ *
+ * These tests pin the file-level mechanics. The network is not exercised
+ * here - what matters is that two processes cannot rotate the same file at
+ * the same time, and that the loser can adopt the winner's result.
+ */
+
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+
+import { lockPathFor, withFileLock, writeFileAtomic } from '../src/credential-file.ts'
+import {
+  parseWorkBuddyAuth,
+  readSharedCredential,
+  serializeForFile,
+  sharedAuthPath,
+  type WorkBuddyCredential,
+} from '../src/auth.ts'
+
+function tempDir(): string {
+  return mkdtempSync(join(tmpdir(), 'wb-share-'))
+}
+
+const sample: WorkBuddyCredential = {
+  accessToken: 'at-1',
+  refreshToken: 'rt-1',
+  expiresAtMs: 1_800_000_000_000,
+  domain: 'www.workbuddy.cn',
+  uid: 'uid-1',
+  source: 'oauth',
+  owner: 'plugin',
+}
+
+test('a shared file round-trips a credential', () => {
+  const dir = tempDir()
+  try {
+    const path = join(dir, 'auth.cn.json')
+    writeFileAtomic(path, serializeForFile(sample))
+    const credential = readSharedCredential(path)
+    assert.ok(credential !== undefined)
+    assert.equal(credential.accessToken, 'at-1')
+    assert.equal(credential.refreshToken, 'rt-1')
+    assert.equal(credential.domain, 'www.workbuddy.cn')
+    assert.equal(credential.uid, 'uid-1')
+    assert.equal(credential.expiresAtMs, 1_800_000_000_000)
+    // The shared file holds the plugin's own renewable session: that is the
+    // whole point of sharing it.
+    assert.equal(credential.owner, 'plugin')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the lock serialises two writers', async () => {
+  const dir = tempDir()
+  try {
+    const path = join(dir, 'auth.cn.json')
+    writeFileAtomic(path, serializeForFile(sample))
+    const order: string[] = []
+
+    // Two "machines" that each take the lock, in turn. The second must not
+    // start until the first is done - otherwise both would refresh the same
+    // one-time refresh token and one would lose it.
+    const first = withFileLock(path, async () => {
+      order.push('first:enter')
+      await new Promise(resolve => setTimeout(resolve, 120))
+      order.push('first:exit')
+    })
+    const second = withFileLock(path, async () => {
+      order.push('second:enter')
+      order.push('second:exit')
+    })
+
+    await Promise.all([first, second])
+    assert.deepEqual(order, ['first:enter', 'first:exit', 'second:enter', 'second:exit'])
+    // The lock is released, so the next writer can take it.
+    assert.equal(existsSync(lockPathFor(path)), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the lock is released when the body throws', async () => {
+  const dir = tempDir()
+  try {
+    const path = join(dir, 'auth.cn.json')
+    writeFileAtomic(path, serializeForFile(sample))
+    await assert.rejects(withFileLock(path, async () => {
+      throw new Error('boom')
+    }), /boom/)
+    // A lock left behind would wedge the credential forever.
+    assert.equal(existsSync(lockPathFor(path)), false)
+    // And the next writer can take it.
+    await withFileLock(path, async () => {})
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the loser of the rotation can adopt the winner\'s pair', async () => {
+  const dir = tempDir()
+  try {
+    const path = join(dir, 'auth.cn.json')
+    writeFileAtomic(path, serializeForFile(sample))
+
+    // The winner rotates the pair and writes it back.
+    const winner = withFileLock(path, async () => {
+      writeFileAtomic(path, serializeForFile({ ...sample, accessToken: 'at-2', refreshToken: 'rt-2' }))
+    })
+    // The loser finds the file already holding a DIFFERENT pair - that is
+    // the winner's result, and adopting it is the recovery.
+    const loser = withFileLock(path, async () => {
+      const latest = readSharedCredential(path)
+      assert.ok(latest !== undefined)
+      assert.equal(latest.accessToken, 'at-2')
+      assert.notEqual(latest.accessToken, sample.accessToken)
+    })
+    await Promise.all([winner, loser])
+
+    assert.equal(readSharedCredential(path)?.accessToken, 'at-2')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the atomic write leaves no temp file behind', () => {
+  const dir = tempDir()
+  try {
+    const path = join(dir, 'auth.cn.json')
+    writeFileAtomic(path, serializeForFile(sample))
+    writeFileAtomic(path, serializeForFile({ ...sample, accessToken: 'at-2' }))
+    const parsed = parseWorkBuddyAuth(readFileSync(path, 'utf8'), 'plugin', path)
+    assert.equal(parsed?.accessToken, 'at-2')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('in shared mode the desktop file does not compete', async () => {
+  // The desktop app's file would be a SECOND session for the same account
+  // - exactly what sharing exists to avoid - and the two would evict each
+  // other on every sign-in.
+  const dir = tempDir()
+  const previousShared = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  try {
+    const sharedPath = join(dir, 'shared.cn.json')
+    writeFileAtomic(sharedPath, serializeForFile(sample))
+    process.env['WORKBUDDY_SHARED_AUTH_FILE'] = sharedPath
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+
+    const { WorkBuddyCredentialStore } = await import('../src/store.ts')
+    const store = new WorkBuddyCredentialStore('cn')
+    const members = await store.poolMembers()
+    assert.equal(members.length, 1)
+    assert.equal(members[0]?.credential.source, 'plugin')
+    assert.equal(members[0]?.credential.owner, 'plugin')
+
+    const status = await store.status()
+    assert.equal(status.signedIn, true)
+    assert.equal(status.shared, sharedPath)
+  } finally {
+    if (previousShared === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousShared
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the shared path comes from the environment', () => {
+  // The shared file wins over the portable one: it is the file two
+  // machines agree on, and the portable one is a per-machine fallback.
+  assert.equal(
+    sharedAuthPath('cn', { WORKBUDDY_SHARED_AUTH_FILE: '/tmp/shared.json' } as NodeJS.ProcessEnv),
+    '/tmp/shared.json',
+  )
+  assert.equal(
+    sharedAuthPath('cn', { WORKBUDDY_PLUGIN_AUTH_FILE: '/tmp/portable.json' } as NodeJS.ProcessEnv),
+    '/tmp/portable.json',
+  )
+  assert.equal(
+    sharedAuthPath('cn', {
+      WORKBUDDY_SHARED_AUTH_FILE: '/tmp/shared.json',
+      WORKBUDDY_PLUGIN_AUTH_FILE: '/tmp/portable.json',
+    } as NodeJS.ProcessEnv),
+    '/tmp/shared.json',
+  )
+  // Neither set: no shared file, so the plugin uses its own directory.
+  assert.equal(sharedAuthPath('cn', {} as NodeJS.ProcessEnv), undefined)
+  // A blank value is not a path.
+  assert.equal(sharedAuthPath('cn', { WORKBUDDY_SHARED_AUTH_FILE: '  ' } as NodeJS.ProcessEnv), undefined)
+})

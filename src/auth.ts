@@ -25,6 +25,11 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { regionOf } from './upstream.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
+import {
+  isWorkBuddyCredentialOwner,
+  ownerOfSource,
+  type WorkBuddyCredentialOwner,
+} from './credential-owner.ts'
 
 /** One WorkBuddy credential, whatever file it came from. */
 export interface WorkBuddyCredential {
@@ -43,6 +48,15 @@ export interface WorkBuddyCredential {
   source: 'desktop' | 'plugin' | 'oauth' | 'env'
   /** File this credential was read from (diagnostics only; never logged). */
   filePath?: string
+  /**
+   * Which SESSION owns this credential, and therefore whether the plugin may
+   * renew it. Absent means "cannot be attributed" -> read-only.
+   *
+   * This is not the same as `source`: `source` names the file, `owner` names
+   * the session. The desktop file's token belongs to the desktop app's
+   * session even when the plugin reads it.
+   */
+  owner?: WorkBuddyCredentialOwner
 }
 
 /** Basename of the live WorkBuddy desktop auth file. */
@@ -53,6 +67,33 @@ export const WORKBUDDY_AUTH_FILE_ENV = 'WORKBUDDY_AUTH_FILE'
 
 /** Env variable that overrides the plugin credential file location. */
 export const WORKBUDDY_PLUGIN_AUTH_ENV = 'WORKBUDDY_PLUGIN_AUTH_FILE'
+
+/**
+ * Env variable pointing at a credential file SHARED with another machine.
+ *
+ * The file must live somewhere both machines can read and write (a synced
+ * folder, a shared volume). It holds ONE token pair for the account, so
+ * the two machines never hold competing copies of a one-time secret.
+ */
+export const WORKBUDDY_SHARED_AUTH_ENV = 'WORKBUDDY_SHARED_AUTH_FILE'
+
+/**
+ * Env variable that turns the desktop app's auth file OFF.
+ *
+ * `WORKBUDDY_IGNORE_DESKTOP=1` makes the plugin ignore that file entirely.
+ *
+ * Use it on a machine that does not use the WorkBuddy desktop app: probing
+ * for the app costs a filesystem walk on every credential resolution, and
+ * the file's session can be revoked from another machine without the local
+ * file ever saying so.
+ */
+export const WORKBUDDY_IGNORE_DESKTOP_ENV = 'WORKBUDDY_IGNORE_DESKTOP'
+
+/** Whether the desktop app's auth file is switched off. */
+export function desktopSourceDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[WORKBUDDY_IGNORE_DESKTOP_ENV]?.trim().toLowerCase()
+  return value === '1' || value === 'true' || value === 'yes'
+}
 
 /** Platform-default directories holding the desktop app's auth file. */
 export function defaultDesktopAuthDirs(
@@ -147,6 +188,12 @@ export function parseWorkBuddyAuth(
   const refreshToken = openField !== undefined ? openField(auth['refreshToken']) : asString(auth['refreshToken'])
   if (accessToken === undefined || accessToken === '') return undefined
   const expiresAtMs = typeof auth['expiresAt'] === 'number' ? expiryToMs(auth['expiresAt']) : 0
+  // The owner may be stated by the document (a vault entry the plugin wrote,
+  // or an imported one). Absent means it cannot be attributed, so it falls
+  // back to the file's own source: a desktop file's token is the desktop
+  // app's session, whatever read it.
+  const stated = document['owner']
+  const owner = isWorkBuddyCredentialOwner(stated) ? stated : ownerOfSource(source)
   return {
     accessToken,
     refreshToken: refreshToken ?? '',
@@ -159,6 +206,7 @@ export function parseWorkBuddyAuth(
     ...optionalField('uin', openField !== undefined ? openField(identity['uin']) : asString(identity['uin'])),
     source,
     filePath,
+    owner,
   }
 }
 
@@ -255,6 +303,39 @@ function ownAuthPath(region: WorkBuddyRegion): string {
   return join(pluginDataDir(), `auth.${region}.json`)
 }
 
+/**
+ * The credential file two machines SHARE.
+ *
+ * The upstream keeps one session per account, and its refresh token is
+ * single-use. Two machines that each hold their own copy of the same
+ * credential therefore hold two copies of a one-time secret: whoever
+ * refreshes first invalidates the other's, and the loser is left with a
+ * token that the upstream has already revoked.
+ *
+ * Sharing ONE file removes the split: there is one token pair, in one
+ * place. A refresh takes the file's lock, rotates the pair, and writes it
+ * back, so the other machine reads the new pair on its next request.
+ *
+ * The path comes from `WORKBUDDY_SHARED_AUTH_FILE` (a file in a synced
+ * folder - a cloud drive, a shared volume) or `WORKBUDDY_PLUGIN_AUTH_FILE`
+ * when that is set.
+ */
+export function sharedAuthPath(
+  region: WorkBuddyRegion,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const shared = nonEmpty(env[WORKBUDDY_SHARED_AUTH_ENV])
+  if (shared !== undefined) return shared
+  const portable = nonEmpty(env[WORKBUDDY_PLUGIN_AUTH_ENV])
+  if (portable !== undefined) return portable
+  return undefined
+}
+
+/** Whether the credential file is shared with another machine. */
+export function sharedAuthEnabled(): boolean {
+  return sharedAuthPath('cn') !== undefined
+}
+
 function vaultDir(region: WorkBuddyRegion): string {
   return join(pluginDataDir(), 'workbuddy-vault', region)
 }
@@ -264,6 +345,11 @@ function serializeCredential(credential: WorkBuddyCredential, accountKey: string
   return JSON.stringify({
     format: 1,
     accountId: accountKey,
+    // The owner travels with the credential: a vault entry the user copied
+    // in must stay read-only after a restart, and the plugin's own entries
+    // must stay renewable. Without this line a restart would re-derive the
+    // owner from the file name and lose the distinction.
+    owner: credential.owner ?? ownerOfSource(credential.source),
     auth: {
       accessToken: credential.accessToken,
       refreshToken: credential.refreshToken,
@@ -278,6 +364,33 @@ function serializeCredential(credential: WorkBuddyCredential, accountKey: string
       ...optionalField('uin', credential.uin),
     },
   }, null, 2)
+}
+
+/**
+ * Serialize a credential for a file another machine reads.
+ *
+ * The owner is stated as `plugin` because the file holds the plugin's own
+ * renewable session - that is the point of sharing it: ONE token pair, in
+ * ONE place, so the two machines never hold competing copies of a
+ * one-time secret.
+ */
+export function serializeForFile(credential: WorkBuddyCredential): string {
+  return serializeCredential({ ...credential, owner: 'plugin' }, workbuddyAccountId(credential))
+}
+
+/**
+ * Read a credential from a file the user pointed at (the shared file).
+ *
+ * The owner comes from the document; a file without one is treated as the
+ * plugin's own session, because that is what this path is for.
+ */
+export function readSharedCredential(path: string): WorkBuddyCredential | undefined {
+  if (!existsSync(path)) return undefined
+  try {
+    return parseWorkBuddyAuth(readFileSync(path, 'utf8'), 'plugin', path)
+  } catch {
+    return undefined
+  }
 }
 
 /**
