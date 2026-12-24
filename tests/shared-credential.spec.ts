@@ -212,12 +212,32 @@ test('a configured shared file that has not arrived is reported, not hidden', as
 test('the shared path comes from the environment', () => {
   // The environment variable wins over the remembered setting: it is the
   // escape hatch for a path that genuinely differs per shell.
-  assert.equal(
-    sharedAuthPath('cn', { WORKBUDDY_SHARED_AUTH_FILE: '/tmp/shared.json' } as NodeJS.ProcessEnv),
-    '/tmp/shared.json',
-  )
-  // A blank value is not a path.
-  assert.equal(sharedAuthPath('cn', { WORKBUDDY_SHARED_AUTH_FILE: '  ' } as NodeJS.ProcessEnv), undefined)
+  const dir = tempDir()
+  const previousData = process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+  const previousEnv = process.env['WORKBUDDY_SHARED_AUTH_FILE']
+  try {
+    // Point the remembered setting somewhere else, so this test does not
+    // read whatever THIS machine happens to have configured.
+    process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
+    writeSharedAuthConfig('cn', join(dir, 'remembered.json'))
+
+    assert.equal(
+      sharedAuthPath('cn', { WORKBUDDY_SHARED_AUTH_FILE: '/tmp/shared.json' } as NodeJS.ProcessEnv),
+      '/tmp/shared.json',
+    )
+    // A blank value is not a path, so it falls through to the remembered
+    // setting rather than becoming one.
+    assert.equal(
+      sharedAuthPath('cn', { WORKBUDDY_SHARED_AUTH_FILE: '  ' } as NodeJS.ProcessEnv),
+      join(dir, 'remembered.json'),
+    )
+  } finally {
+    if (previousData === undefined) delete process.env['WORKBUDDY_PLUGIN_DATA_DIR']
+    else process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = previousData
+    if (previousEnv === undefined) delete process.env['WORKBUDDY_SHARED_AUTH_FILE']
+    else process.env['WORKBUDDY_SHARED_AUTH_FILE'] = previousEnv
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('the shared path is remembered, so the env var is optional', () => {

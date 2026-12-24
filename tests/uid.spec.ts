@@ -88,3 +88,21 @@ test('the id is stable for the same account', () => {
     workbuddyAccountId({ uin: '', uid, accessToken: 'token-b' }),
   )
 })
+
+test('one account has one id across sources', () => {
+  // The desktop file carries a `uin`; the vault entry (signed in via OAuth)
+  // does not. Both describe the SAME account, so they must not get two
+  // ids - the pool would then treat one account as two, bill both, and
+  // rotate between two copies of the same session.
+  const uid = 'badba96b-ed73-4c7a-8793-ae687b5fce3a'
+  const fromDesktop = workbuddyAccountId({ uin: '330108035821', uid, accessToken: 'token-a' })
+  const fromVault = workbuddyAccountId({ uin: '', uid, accessToken: 'token-b' })
+  assert.equal(fromDesktop, fromVault)
+})
+
+test('a credential with no uid falls back to the uin', () => {
+  const a = workbuddyAccountId({ uin: '330108035821', uid: '', accessToken: 'token-a' })
+  const b = workbuddyAccountId({ uin: '330108035821', uid: '', accessToken: 'token-b' })
+  assert.equal(a, b)
+  assert.match(a, /^[0-9a-f]{16}$/)
+})

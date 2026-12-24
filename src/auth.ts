@@ -138,6 +138,16 @@ function nonEmpty(value: unknown): string | undefined {
  * Stable account id derived from `uin` (or `uid` when uin is absent).
  * Never the raw identifier: `uin`/`uid` are opaque and may leak into logs.
  *
+ * THE BASIS MUST BE THE SAME ON EVERY SOURCE. An account with a `uin` in
+ * one file and only a `uid` in another is ONE account, and deriving the id
+ * from whichever field happens to be present would give it TWO ids - the
+ * account pool would then treat it as two accounts, bill both, and rotate
+ * between two copies of the same session.
+ *
+ * `uid` is therefore the primary basis: it is present on every source (the
+ * desktop file, the vault, the shared file, and the token's `sub` claim).
+ * `uin` is only a fallback for a credential that has no uid at all.
+ *
  * An account with NEITHER identifier hashes the empty string, which is the
  * same value for every such account - so two of them would collide in the
  * vault and in the account pool, one silently shadowing the other. The
@@ -147,10 +157,10 @@ function nonEmpty(value: unknown): string | undefined {
 export function workbuddyAccountId(
   credential: Pick<WorkBuddyCredential, 'uin' | 'uid' | 'accessToken'>,
 ): string {
-  const basis = credential.uin !== undefined && credential.uin !== ''
-    ? credential.uin
-    : credential.uid !== undefined && credential.uid !== ''
-      ? credential.uid
+  const basis = credential.uid !== undefined && credential.uid !== ''
+    ? credential.uid
+    : credential.uin !== undefined && credential.uin !== ''
+      ? credential.uin
       : credential.accessToken
   return createHash('sha256').update(basis).digest('hex').slice(0, 16)
 }
