@@ -10,11 +10,14 @@
 
 import { randomBytes, randomUUID } from 'node:crypto'
 import {
+  APP_CHANNEL_UA,
+  CATALOG_CLI_UA,
   CHAT_PATH,
   chatBase,
   CLIENT_UA,
   ERROR_BODY_LIMIT,
   GLOBAL_CONFIG_PATH,
+  isGatewayAuthRejection,
   JSON_TIMEOUT_MS,
   MODELS_CATALOG_PATH,
   originReferer,
@@ -22,6 +25,7 @@ import {
   regionOf,
   globalBase,
 } from './upstream.ts'
+export { isGatewayAuthRejection }
 import type { WorkBuddyCredential } from './store.ts'
 import { selectCliModels } from './store.ts'
 import type { WorkBuddyUpstreamModel } from './store.ts'
@@ -38,7 +42,7 @@ import type { WorkBuddyUpstreamModel } from './store.ts'
 export type UpstreamErrorKind =
   | 'hard_credit' | 'soft_rate' | 'model_busy' | 'session_dead'
   | 'policy_reject' | 'account_restricted' | 'channel_reject'
-  | 'model_queue' | 'not_found' | 'server' | 'client'
+  | 'model_queue' | 'not_found' | 'gateway_auth' | 'server' | 'client'
 
 export interface WorkBuddyChatResult {
   ok: boolean
@@ -181,6 +185,7 @@ export function classifyUpstreamError(status: number, body: string): UpstreamErr
   if (parseQueueAnswer(body) !== undefined) return 'model_queue'
   if (status === 429) return 'soft_rate'
   if (status === 404) return 'not_found'
+  if (isGatewayAuthRejection(status, body)) return 'gateway_auth'
   if (status >= 500) return 'server'
   if (status >= 400) return 'client'
   return 'client'
@@ -197,6 +202,7 @@ export const KIND_STATUS: Readonly<Record<UpstreamErrorKind, number>> = {
   channel_reject: 400,
   model_queue: 429,
   not_found: 502,
+  gateway_auth: 401,
   server: 502,
   client: 400,
 }
@@ -227,6 +233,8 @@ export function failureMessage(kind: UpstreamErrorKind, status: number, body: st
       return `${prefix}${clipped}。该请求被服务端策略拒绝；若说明指向内容，请调整后重试`
     case 'channel_reject':
       return `${prefix}${clipped}。该请求被网关的渠道校验拦截：网关匹配的是 system/assistant 消息的开头指纹，与账号、积分、额度都无关，换账号也不会改变结果`
+    case 'gateway_auth':
+      return `workbuddy 网关边缘拒绝（http ${status}）：返回的是 OpenResty/APISIX HTML 错误页，不一定是会话被吊销；请稍后重试，不要盲目重新登录`
     default:
       return `${prefix}${overflow}${clipped}`
   }
@@ -424,6 +432,7 @@ function commonHeaders(credential: WorkBuddyCredential): Record<string, string> 
     'Origin': originReferer(credential),
     'Referer': `${originReferer(credential)}/`,
     'User-Agent': CLIENT_UA,
+    'X-Private-Data': 'true',
   }
 }
 
@@ -438,6 +447,23 @@ function conversationHeaders(): Record<string, string> {
     'X-Conversation-ID': randomUUID(),
     'X-Conversation-Request-ID': randomUUID(),
     'X-Conversation-Message-ID': randomUUID(),
+  }
+}
+
+/**
+ * Account identity headers for `/v3/config`. Enterprise seats receive a
+ * personal roster (missing CLI models) without them, and sending
+ * `X-Enterprise-Id` without `X-User-Id` yields an empty CLI roster — so the
+ * enterprise pair is sent only alongside `X-User-Id`.
+ */
+function catalogIdentityHeaders(credential: WorkBuddyCredential): Record<string, string> {
+  const hasUser = credential.uid !== ''
+  return {
+    ...(hasUser ? { 'X-User-Id': credential.uid } : {}),
+    ...(hasUser && credential.enterpriseId !== undefined && credential.enterpriseId !== ''
+      ? { 'X-Enterprise-Id': credential.enterpriseId, 'X-Tenant-Id': credential.enterpriseId }
+      : {}),
+    ...(credential.domain === '' ? {} : { 'X-Domain': credential.domain }),
   }
 }
 
@@ -465,6 +491,11 @@ async function readEnvelope(response: Response): Promise<Record<string, unknown>
   try {
     parsed = JSON.parse(text)
   } catch {
+    if (isGatewayAuthRejection(response.status, text)) {
+      throw new Error(
+        `workbuddy 网关边缘拒绝（http ${response.status}）：返回的是 OpenResty/APISIX HTML 错误页，不一定是会话被吊销；请稍后重试，不要盲目重新登录`,
+      )
+    }
     throw new Error(`workbuddy upstream returned non-JSON (http ${response.status}): ${text.slice(0, 160)}`)
   }
   if (typeof parsed !== 'object' || parsed === null) {
@@ -485,6 +516,24 @@ function envelopeData(document: Record<string, unknown>): Record<string, unknown
   return typeof data === 'object' && data !== null && !Array.isArray(data)
     ? data as Record<string, unknown>
     : {}
+}
+
+/**
+ * Merge two model rosters preserving `primary`'s order and appending rows that
+ * exist only in `secondary`.
+ */
+export function mergeModelRosters(
+  primary: readonly WorkBuddyUpstreamModel[],
+  secondary: readonly WorkBuddyUpstreamModel[],
+): WorkBuddyUpstreamModel[] {
+  const seen = new Set(primary.map(model => model.id))
+  const merged = [...primary]
+  for (const model of secondary) {
+    if (seen.has(model.id)) continue
+    seen.add(model.id)
+    merged.push(model)
+  }
+  return merged
 }
 
 /**
@@ -531,16 +580,51 @@ export class WorkBuddyUpstreamClient {
   /**
    * Read the model directory for the credential's region.
    *
-   * Both regions read `/v3/config` as the APP's product identity — the CLI
-   * channel's answer is a strict subset and publishes no promotion feed. CN
-   * falls back to the legacy `/v2` document so a gateway that stops serving
-   * the modern one degrades instead of emptying the region.
+   * Global reads `/v3/config` once with the CLI channel UA and once with the
+   * app channel UA and merges them (neither document is a superset of the
+   * other). CN reads `/v3/config` with the app's product UA and falls back to
+   * the legacy `/v2` document if that fails.
    */
   async fetchModels(
     credential: WorkBuddyCredential,
     signal?: AbortSignal,
   ): Promise<readonly WorkBuddyUpstreamModel[]> {
     const timeout = signal ?? AbortSignal.timeout(JSON_TIMEOUT_MS)
+    if (regionOf(credential.domain) === 'global') {
+      const readChannel = async (userAgent: string): Promise<readonly WorkBuddyUpstreamModel[]> => {
+        const response = await fetch(`${globalBase(credential.domain)}${GLOBAL_CONFIG_PATH}`, {
+          headers: {
+            'Authorization': `Bearer ${credential.accessToken}`,
+            'Accept': 'application/json',
+            ...catalogIdentityHeaders(credential),
+            'X-Product': 'SaaS',
+            'X-Requested-With': 'XMLHttpRequest',
+            'Connection': 'close',
+            'User-Agent': userAgent,
+          },
+          signal: timeout,
+        })
+        const envelope = await readEnvelope(response)
+        const data = envelopeData(envelope)
+        return selectCliModels(data['models'], data['agents'])
+      }
+      let cliRoster: readonly WorkBuddyUpstreamModel[] | undefined
+      try {
+        cliRoster = await readChannel(CATALOG_CLI_UA)
+      } catch (error) {
+        console.warn(`[pi-provider-workbuddy] global CLI catalog ${GLOBAL_CONFIG_PATH} failed; falling back to app document:`,
+          error instanceof Error ? error.message : error)
+      }
+      if (cliRoster === undefined) return await readChannel(APP_CHANNEL_UA)
+      try {
+        const appRoster = await readChannel(APP_CHANNEL_UA)
+        return mergeModelRosters(cliRoster, appRoster)
+      } catch (error) {
+        console.warn(`[pi-provider-workbuddy] global app catalog ${GLOBAL_CONFIG_PATH} failed; using CLI document only:`,
+          error instanceof Error ? error.message : error)
+        return cliRoster
+      }
+    }
     const readCatalog = async (path: string): Promise<readonly WorkBuddyUpstreamModel[]> => {
       const response = await fetch(`${chatBase(credential)}${path}`, {
         headers: {
@@ -549,6 +633,7 @@ export class WorkBuddyUpstreamClient {
           'Origin': originReferer(credential),
           'Referer': `${originReferer(credential)}/`,
           'User-Agent': PRODUCT_UA,
+          ...catalogIdentityHeaders(credential),
         },
         signal: timeout,
       })
@@ -559,7 +644,6 @@ export class WorkBuddyUpstreamClient {
     try {
       return await readCatalog(GLOBAL_CONFIG_PATH)
     } catch (error) {
-      if (regionOf(credential.domain) === 'global') throw error
       console.warn(`[pi-provider-workbuddy] CN catalog ${GLOBAL_CONFIG_PATH} failed; falling back to ${MODELS_CATALOG_PATH}:`,
         error instanceof Error ? error.message : error)
       return await readCatalog(MODELS_CATALOG_PATH)

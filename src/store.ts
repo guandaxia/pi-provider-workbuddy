@@ -429,15 +429,17 @@ export class WorkBuddyCredentialStore {
    * Returns the recovered credential, or undefined when there is nothing
    * better to offer.
    */
-  async recoverFromDeadSession(): Promise<WorkBuddyCredential | undefined> {
+  async recoverFromDeadSession(deadAccessToken?: string): Promise<WorkBuddyCredential | undefined> {
+    const previousToken = deadAccessToken ?? this.resolved.get(this.region)?.accessToken
     this.invalidate()
+    if (!sharedAuthActive(this.region)) return undefined
     const sharedPath = sharedAuthPath(this.region)
     if (sharedPath === undefined) return undefined
     const latest = readSharedCredential(sharedPath)
-    if (latest === undefined) return undefined
-    // Only a DIFFERENT pair is a recovery; the same one is just the dead
-    // session again.
-    if (latest.accessToken === '') return undefined
+    if (latest === undefined || latest.accessToken === '') return undefined
+    // Only a DIFFERENT pair is a recovery; caching the same dead token again
+    // would just serve the revoked session on the next call.
+    if (previousToken !== undefined && latest.accessToken === previousToken) return undefined
     this.resolved.set(this.region, latest)
     return latest
   }

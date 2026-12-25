@@ -246,12 +246,16 @@ test('a dead session is recovered by re-reading the shared file', async () => {
     }))
 
     // The recovery re-reads the file and adopts the newer pair.
-    const recovered = await store.recoverFromDeadSession()
+    const recovered = await store.recoverFromDeadSession('at-1')
     assert.ok(recovered !== undefined)
     assert.equal(recovered.accessToken, 'at-2')
     assert.equal(recovered.refreshToken, 'rt-2')
 
-    // And the next resolution serves it.
+    // If the file still carries the same dead token, recovery reports nothing
+    // instead of returning and re-caching the dead session.
+    assert.equal(await store.recoverFromDeadSession('at-2'), undefined)
+
+    // And the next resolution serves the recovered pair.
     const next = await store.resolve()
     assert.equal(next.accessToken, 'at-2')
   } finally {
@@ -451,7 +455,7 @@ test('a sign-in replaces the account\'s vault entry, and keeps the others', asyn
     process.env['WORKBUDDY_PLUGIN_DATA_DIR'] = join(dir, 'plugin')
 
     const { WorkBuddyCredentialStore } = await import('../src/store.ts')
-    const { saveVaultAccount } = await import('../src/auth.ts')
+    const { saveVaultAccount, workbuddyAccountId } = await import('../src/auth.ts')
     const store = new WorkBuddyCredentialStore('cn')
 
     // Another account is already in the vault.
@@ -464,6 +468,15 @@ test('a sign-in replaces the account\'s vault entry, and keeps the others', asyn
       source: 'oauth',
       owner: 'plugin',
     })
+    // A legacy duplicate file for uid-1 written under an empty-uid filename.
+    const encode = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
+    const jwtForUid1 = `${encode({ alg: 'RS256' })}.${encode({ sub: 'uid-1', sub_type: 'user' })}.sig`
+    writeFileAtomic(join(dir, 'plugin', 'workbuddy-vault', 'cn', 'e3b0c44298fc1c14.json'), JSON.stringify({
+      format: 1,
+      accountId: 'e3b0c44298fc1c14',
+      auth: { accessToken: jwtForUid1, refreshToken: 'rt-legacy', expiresAt: Date.now() + 86_400_000, domain: 'www.codebuddy.cn' },
+      account: { uid: '' },
+    }))
 
     store.acceptOAuthCredential({
       accessToken: 'at-new',
@@ -478,6 +491,9 @@ test('a sign-in replaces the account\'s vault entry, and keeps the others', asyn
     const byUid = new Map([...vault.values()].map(c => [c.uid, c]))
     // The signed-in account is in the vault...
     assert.equal(byUid.get('uid-1')?.accessToken, 'at-new')
+    // ...the legacy duplicate for the same account was cleaned up...
+    assert.equal(existsSync(join(dir, 'plugin', 'workbuddy-vault', 'cn', 'e3b0c44298fc1c14.json')), false)
+    assert.equal(existsSync(join(dir, 'plugin', 'workbuddy-vault', 'cn', `${workbuddyAccountId({ uid: 'uid-1', uin: '', accessToken: 'at-new' })}.json`)), true)
     // ...and the other account is still there.
     assert.equal(byUid.get('uid-other')?.accessToken, 'at-other')
   } finally {

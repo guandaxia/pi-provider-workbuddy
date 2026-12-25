@@ -136,3 +136,35 @@ test('the four request-level kinds never rotate', () => {
     assert.equal(shouldRotateOn(kind), false)
   }
 })
+
+test('a successful request clears a recorded failure on the serving account', async () => {
+  const cleared: string[] = []
+  const members = [
+    {
+      id: 'a',
+      credential: credential('a'),
+      expiresAtMs: 0,
+      failure: { kind: 'transport' as const, untilMs: Date.now() + 60_000, atMs: Date.now() },
+    },
+    { id: 'b', credential: credential('b'), expiresAtMs: 0 },
+  ]
+  const resolver: PoolResolver = {
+    async candidates() { return members },
+    recordFailure() {},
+    clearFailure(id) { cleared.push(id) },
+  }
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response(
+    'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+  )) as typeof fetch
+  try {
+    const stream = createWorkBuddyStream(async () => members[0]!.credential, resolver)
+    for await (const _ev of stream(MODEL, CONTEXT, {})) {
+      // drain
+    }
+    assert.deepEqual(cleared, ['a'])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

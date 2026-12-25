@@ -97,7 +97,7 @@ export function createWorkBuddyStream(
   resolveCredential: CredentialResolver,
   pool?: PoolResolver,
   onSessionDead?: () => void,
-  recover?: () => Promise<WorkBuddyCredential | undefined>,
+  recover?: (deadAccessToken?: string) => Promise<WorkBuddyCredential | undefined>,
 ): (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => AssistantMessageEventStream {
   return (model, context, options) => {
     const stream = createAssistantMessageEventStream()
@@ -196,6 +196,9 @@ export function createWorkBuddyStream(
 
               const result = await upstream.chatStream(credential, prepared, signal, target.href, merged)
               if (result.ok) {
+                if (pool !== undefined && serving.failure !== undefined) {
+                  pool.clearFailure(serving.id)
+                }
                 // Post-process the SSE stream: recover DSML tool calls
                 // written into delta.content before the inner api parses
                 // the frames.
@@ -220,7 +223,7 @@ export function createWorkBuddyStream(
               if (kind === 'session_dead' && !recoveredFromDeadSession) {
                 recoveredFromDeadSession = true
                 onSessionDead?.()
-                const fresh = await recover?.()
+                const fresh = await recover?.(credential.accessToken)
                 if (fresh !== undefined && fresh.accessToken !== credential.accessToken) {
                   serving = { ...serving, credential: fresh }
                   continue

@@ -166,6 +166,7 @@ function poolFailureKind(kind: string): 'rate-limited' | 'credits-exhausted' | '
     case 'session_dead': return 'credential-rejected'
     case 'account_restricted': return 'account-restricted'
     case 'not_found': return 'model-missing'
+    case 'gateway_auth': return 'transport'
     default: return 'transport'
   }
 }
@@ -263,7 +264,7 @@ export default async function (pi: ExtensionAPI) {
       () => storeFor(region).invalidate(),
       // Adopt the pair the shared file now names, if it is a different
       // one. Returns undefined when there is nothing better to offer.
-      async () => storeFor(region).recoverFromDeadSession(),
+      async (deadAccessToken?: string) => storeFor(region).recoverFromDeadSession(deadAccessToken),
     )
 
   const registerRegion = (region: WorkBuddyRegion, models: readonly WorkBuddyUpstreamModel[]) => {
@@ -309,14 +310,10 @@ export default async function (pi: ExtensionAPI) {
               filePath: '(oauth)',
             })
             // Refresh the model catalog right away so the region's models
-            // appear without a restart.
+            // appear without a restart. Reuse `registerRegion` so `oauth`
+            // and `streamSimple` stay intact on the re-registered provider.
             const models2 = await fetchCatalog(region2, true)
-            pi.registerProvider(PROVIDER_IDS[region2], {
-              name: PROVIDER_NAMES[region2],
-              baseUrl: region2 === 'cn' ? CN_CHAT_BASE : GLOBAL_BASE,
-              api: 'workbuddy-api',
-              models: toModelConfigs(region2, models2),
-            })
+            registerRegion(region2, models2)
             return {
               refresh: account.refreshToken,
               access: account.accessToken,
@@ -486,7 +483,13 @@ export default async function (pi: ExtensionAPI) {
           // upstream does not rewrite it when it revokes the session. A
           // line that only shows the expiry therefore reads as "fine" for a
           // credential that is already dead - so say so here.
-          if (status.expiresAtMs !== undefined && status.expiresAtMs > Date.now()) {
+          // A gateway HTML 401/403 is an edge rejection, not proof that the
+          // session was revoked — do not tell the user to re-login for it.
+          if (
+            status.expiresAtMs !== undefined
+            && status.expiresAtMs > Date.now()
+            && !message.includes('网关边缘拒绝')
+          ) {
             lines.push('  ⚠ 上游已拒绝这份凭据（会话已被吊销），但文件里的过期时间还没到——需要重新登录')
             lines.push(`    常见原因：同一账号在别处重新登录过（桌面端、网页、另一台机器），旧会话被作废。`)
           }

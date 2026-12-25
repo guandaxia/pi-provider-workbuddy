@@ -81,6 +81,26 @@ export const PRODUCT_UA = 'WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0'
 export const APP_VERSION = PRODUCT_UA.match(/WorkBuddy\/([^\s]+)/u)?.[1] ?? '5.8.3'
 
 /**
+ * Global `/v3/config` publishes two different rosters depending on channel UA:
+ * neither is a superset of the other (the CLI channel carries free rows like
+ * `deepseek-v4.1-flash` and `hy4-preview` that the app document omits).
+ */
+export const APP_CHANNEL_UA = `WorkBuddy/${APP_VERSION}`
+export const CATALOG_CLI_UA = CLIENT_UA
+
+/**
+ * Whether an HTTP 401/403 body is an edge gateway HTML rejection (OpenResty /
+ * APISIX) rather than a business JSON `12153` session revocation. Measured by
+ * dsh-connect-workbuddy (#305/#316/#366): anonymous requests receive the same
+ * HTML page, so it cannot be attributed to a revoked session.
+ */
+export function isGatewayAuthRejection(status: number, text: string): boolean {
+  if (status !== 401 && status !== 403) return false
+  const lower = text.toLowerCase()
+  return lower.includes('openresty') || lower.includes('apisix') || lower.includes('authorization required')
+}
+
+/**
  * Region for a login domain; an empty domain means CN (matching upstream
  * tooling). `codebuddy.ai` is the international CLI brand — missing it sent
  * those tokens to the CN gateway, which rejected them with an HTML 401.

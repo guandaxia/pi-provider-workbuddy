@@ -23,6 +23,7 @@ export function chatHeadersFor(credential: WorkBuddyCredential): Record<string, 
       : { 'X-Enterprise-Id': credential.enterpriseId }),
     ...(credential.domain === '' ? { 'X-No-Department-Info': '1' } : { 'X-Domain': credential.domain }),
     'X-Product': 'SaaS',
+    'X-Private-Data': 'true',
     ...randomUUIDHeaders(),
   }
 }

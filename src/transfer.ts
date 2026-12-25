@@ -28,7 +28,7 @@
  * out. This is the same rule the desktop app's file obeys.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import {
@@ -38,6 +38,7 @@ import {
   workbuddyAccountId,
   type WorkBuddyCredential,
 } from './auth.ts'
+import { writeFileAtomic } from './credential-file.ts'
 import { knownRegionOf, regionOf } from './upstream.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
 
@@ -204,22 +205,7 @@ export function transferExportPath(region: WorkBuddyRegion): string {
  * The file is the account: it must not be world-readable.
  */
 export function writeTransferFile(path: string, content: string): void {
-  mkdirSync(join(path, '..'), { recursive: true })
-  const tmp = `${path}.tmp`
-  writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
-  try {
-    renameSync(tmp, path)
-  } catch {
-    writeFileSync(path, content, { encoding: 'utf8', mode: 0o600 })
-  }
-  try {
-    // `mode` only applies when the file is created, and a rename can carry
-    // the temp file's mode across — but on Windows the ACL is what counts,
-    // and the caller's user profile already restricts the directory.
-    chmodSync(path, 0o600)
-  } catch {
-    // Best effort; the file is still inside the user's own profile.
-  }
+  writeFileAtomic(path, content, { mode: 0o600 })
 }
 
 /** Read a transfer file from disk. */

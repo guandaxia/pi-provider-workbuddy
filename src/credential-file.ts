@@ -33,6 +33,7 @@
  */
 
 import {
+  chmodSync,
   closeSync,
   existsSync,
   mkdirSync,
@@ -132,24 +133,34 @@ export async function withFileLock<T>(path: string, fn: () => Promise<T>): Promi
  * rename over the target. The temp name carries the pid, so two processes
  * sharing a directory never write the same temp file.
  */
-export function writeFileAtomic(path: string, content: string): void {
+export function writeFileAtomic(path: string, content: string, options?: { mode?: number }): void {
   try {
     mkdirSync(join(path, '..'), { recursive: true })
   } catch {
     // Reported by the write below.
   }
   const tmp = `${path}.tmp.${process.pid}`
-  writeFileSync(tmp, content, 'utf8')
+  const writeOptions = options?.mode === undefined
+    ? { encoding: 'utf8' as const }
+    : { encoding: 'utf8' as const, mode: options.mode }
+  writeFileSync(tmp, content, writeOptions)
   try {
     renameSync(tmp, path)
   } catch {
     // A rename can fail across some network filesystems; fall back to a
     // direct write, which is still better than losing the credential.
-    writeFileSync(path, content, 'utf8')
+    writeFileSync(path, content, writeOptions)
     try {
       unlinkSync(tmp)
     } catch {
       // Best effort.
+    }
+  }
+  if (options?.mode !== undefined) {
+    try {
+      chmodSync(path, options.mode)
+    } catch {
+      // Best effort; Windows relies on profile ACLs.
     }
   }
 }

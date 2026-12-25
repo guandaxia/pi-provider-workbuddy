@@ -16,11 +16,19 @@
  * status costs nothing, and nothing else is written upstream.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pluginDataDir, workbuddyAccountId } from './auth.ts'
 import type { WorkBuddyCredential } from './auth.ts'
-import { CLIENT_UA, CN_BILLING_BASE, CHECKIN_STATUS_PATHS, DAILY_CHECKIN_PATH, JSON_TIMEOUT_MS } from './upstream.ts'
+import { writeFileAtomic } from './credential-file.ts'
+import {
+  CLIENT_UA,
+  CN_BILLING_BASE,
+  CHECKIN_STATUS_PATHS,
+  DAILY_CHECKIN_PATH,
+  isGatewayAuthRejection,
+  JSON_TIMEOUT_MS,
+} from './upstream.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
 
 /** The campaign as one account sees it. Absent fields stay undefined. */
@@ -123,11 +131,10 @@ async function billingPost(
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('not an object')
     envelope = parsed as Record<string, unknown>
   } catch {
-    throw new WorkBuddyCheckinError(
-      `签到接口返回了非 JSON 响应（http ${response.status}）：${text.slice(0, 160)}`,
-      0,
-      response.status,
-    )
+    const message = isGatewayAuthRejection(response.status, text)
+      ? `签到接口被网关边缘拒绝（http ${response.status}）：返回的是 HTML 错误页，不一定是会话被吊销；请稍后重试，不要盲目重新登录`
+      : `签到接口返回了非 JSON 响应（http ${response.status}）：${text.slice(0, 160)}`
+    throw new WorkBuddyCheckinError(message, 0, response.status)
   }
   const code = typeof envelope['code'] === 'number' ? envelope['code'] : 0
   const data = typeof envelope['data'] === 'object' && envelope['data'] !== null && !Array.isArray(envelope['data'])
@@ -440,14 +447,7 @@ export function saveCheckinRecord(
   file[recordKey(region, credential)] = record
   const path = checkinRecordPath()
   try {
-    mkdirSync(join(path, '..'), { recursive: true })
-  } catch {
-    return
-  }
-  const tmp = `${path}.tmp`
-  try {
-    writeFileSync(tmp, JSON.stringify(file, null, 2), 'utf8')
-    renameSync(tmp, path)
+    writeFileAtomic(path, JSON.stringify(file, null, 2))
   } catch {
     // A read-only data dir only costs the next offline display.
   }

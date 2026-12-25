@@ -20,7 +20,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { regionOf } from './upstream.ts'
@@ -30,6 +30,7 @@ import {
   ownerOfSource,
   type WorkBuddyCredentialOwner,
 } from './credential-owner.ts'
+import { writeFileAtomic } from './credential-file.ts'
 
 /** One WorkBuddy credential, whatever file it came from. */
 export interface WorkBuddyCredential {
@@ -506,11 +507,6 @@ export function piAuthPath(): string {
   return join(piDir, 'auth.json')
 }
 
-/** Whether the credential file is shared with another machine. */
-export function sharedAuthEnabled(): boolean {
-  return sharedAuthPath('cn') !== undefined
-}
-
 function vaultDir(region: WorkBuddyRegion): string {
   return join(pluginDataDir(), 'workbuddy-vault', region)
 }
@@ -574,18 +570,7 @@ export function readSharedCredential(path: string): WorkBuddyCredential | undefi
  */
 export function saveOwnCredential(region: WorkBuddyRegion, credential: WorkBuddyCredential): void {
   const filePath = ownAuthPath(region)
-  try {
-    mkdirSync(join(filePath, '..'), { recursive: true })
-  } catch {
-    // An unwritable data dir is reported by the caller's error, not here.
-  }
-  const tmp = `${filePath}.tmp`
-  writeFileSync(tmp, serializeCredential(credential, workbuddyAccountId(credential)), 'utf8')
-  try {
-    renameSync(tmp, filePath)
-  } catch {
-    writeFileSync(filePath, serializeCredential(credential, workbuddyAccountId(credential)), 'utf8')
-  }
+  writeFileAtomic(filePath, serializeCredential(credential, workbuddyAccountId(credential)))
 }
 
 /** Read the plugin's own refreshed copy for one region. */
@@ -632,8 +617,26 @@ export function readVaultAccounts(region: WorkBuddyRegion): Map<string, WorkBudd
 /** Persist one OAuth-signed-in account into the vault (one file per account). */
 export function saveVaultAccount(region: WorkBuddyRegion, credential: WorkBuddyCredential): string {
   const accountId = workbuddyAccountId(credential)
-  mkdirSync(vaultDir(region), { recursive: true })
-  writeFileSync(join(vaultDir(region), `${accountId}.json`), serializeCredential(credential, accountId), 'utf8')
+  const dir = vaultDir(region)
+  const targetName = `${accountId}.json`
+  writeFileAtomic(join(dir, targetName), serializeCredential(credential, accountId))
+  // Remove legacy duplicate files for this same account (e.g. files written
+  // under `sha256("")` before uid fallback from the JWT `sub` claim).
+  try {
+    for (const fileName of readdirSync(dir)) {
+      if (!fileName.endsWith('.json') || fileName === targetName) continue
+      const existing = readVaultAccount(region, fileName)
+      if (existing !== undefined && workbuddyAccountId(existing) === accountId) {
+        try {
+          unlinkSync(join(dir, fileName))
+        } catch {
+          // Best effort; the target file is already updated.
+        }
+      }
+    }
+  } catch {
+    // Best effort.
+  }
   return accountId
 }
 

@@ -6,8 +6,9 @@
  *   1. POST `{base}/v2/plugin/auth/state?platform=workbuddy` → `{state, authUrl}`;
  *   2. the user opens the authorization URL in a browser and signs in;
  *   3. GET `{base}/v2/plugin/auth/token?state={state}` until it carries tokens;
- *   4. GET `{base}/v2/plugin/login/account` for the profile (display metadata;
- *      its absence must not fail a login whose tokens are already in hand).
+ *   4. GET `{base}/v2/plugin/account` (falling back to `{base}/v2/plugin/login/account`)
+ *      for the profile (display metadata; its absence must not fail a login whose
+ *      tokens are already in hand).
  *
  * The login session is bound to region AND base and lives only in process
  * memory; a restart cancels it. The international product signs in through
@@ -215,16 +216,30 @@ async function collectAccount(
   const domain = firstString(tokenData, ['domain', 'Domain'])
   if (domain !== '') headers['X-Domain'] = domain
   let profile: Record<string, unknown> = {}
-  try {
-    const response = await fetch(`${session.base}${API_PREFIX}/login/account`, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(30_000),
-    })
-    const document = await readJson(response)
-    if (document !== undefined) profile = envelopeData(document)
-  } catch {
-    // Display metadata; its absence must not fail a login already in hand.
+  // Try `/account` first: `/login/account` answers `12151: not choose login
+  // account` with an empty envelope on current upstreams. Keep `/login/account`
+  // only as a fallback for hosts that still serve it, and accept the first
+  // response that carries a uid.
+  for (const profilePath of [`${API_PREFIX}/account`, `${API_PREFIX}/login/account`]) {
+    try {
+      const response = await fetch(`${session.base}${profilePath}`, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(30_000),
+      })
+      const document = await readJson(response)
+      if (document === undefined) continue
+      const data = envelopeData(document)
+      if (firstString(data, ['uid', 'Uid', 'userId', 'UserID']) !== '') {
+        profile = data
+        break
+      }
+      if (Object.keys(profile).length === 0 && Object.keys(data).length > 0) {
+        profile = data
+      }
+    } catch {
+      // Display metadata; its absence must not fail a login already in hand.
+    }
   }
   const refresh = firstString(tokenData, ['refreshToken', 'refresh_token', 'RefreshToken'])
   // The account endpoint answers with nothing on the current upstream, so

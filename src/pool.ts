@@ -215,17 +215,10 @@ export function exclusionOf(member: PoolMember, nowMs: number): PoolExclusion {
 /**
  * Rank the members and pick the one that serves.
  *
- * The order is: usable first, then credits closest to expiring (so they get
- * spent before they are lost), then the larger balance, then the credential
- * that lasts longer, then the account id - so the result is a total order
- * and does not wobble when the account table is reordered.
- *
- * "Credits closest to expiring" is ranked ABOVE "larger balance" on purpose:
- * with a strict lexicographic order the expiring rule never fires, because
- * two balances are almost never exactly equal. The cost is that one credit
- * about to expire outranks a balance of fifty thousand - which is the point,
- * since that one credit is lost otherwise and the large balance is still
- * there next time.
+ * The order is: usable first, then the larger known credit balance (members
+ * without a populated `credits` field score 0), then the credential that
+ * lasts longer, then the account id - so the result is a total order and
+ * does not wobble when the account table is reordered.
  */
 export function rankPool(
   members: readonly PoolMember[],
